@@ -1119,8 +1119,8 @@ describe("every reusable that starts the agent installs one pinned Claude Code",
    */
   it("is the version the service's worker installs by default", () => {
     const pinned = starting.map((file) => CLAUDE_CODE_INSTALL.exec(stepsOf(file).find((s) => (s.run ?? "").includes("@anthropic-ai/claude-code"))?.run?.trim() ?? "")?.[1]);
-    const defaulted = /^CLAUDE_CODE_VERSION=\$\{CLAUDE_CODE_VERSION:-([^}]+)\}$/m.exec(fs.readFileSync("deploy/unraid/install-box.sh", "utf8"))?.[1];
-    const example = /^#CLAUDE_CODE_VERSION=(.+)$/m.exec(fs.readFileSync("deploy/unraid/agent-service.conf.example", "utf8"))?.[1];
+    const defaulted = /^CLAUDE_CODE_VERSION=\$\{CLAUDE_CODE_VERSION:-([^}]+)\}$/m.exec(fs.readFileSync("deploy/box/install-box.sh", "utf8"))?.[1];
+    const example = /^#CLAUDE_CODE_VERSION=(.+)$/m.exec(fs.readFileSync("deploy/agent-service.conf.example", "utf8"))?.[1];
     expect(pinned[0]).toBeDefined();
     expect(defaulted, "install-box.sh's default").toBe(pinned[0]);
     expect(example, "agent-service.conf.example's").toBe(pinned[0]);
@@ -4393,7 +4393,7 @@ describe("the toolchain from mise.toml", () => {
   });
 
   it.each(toolchainJobs)("%s: pins mise to the box's MISE_VERSION", (_name, job) => {
-    const box = /^MISE_VERSION=\$\{MISE_VERSION:-([^}]+)\}$/m.exec(fs.readFileSync("deploy/unraid/install-box.sh", "utf8"))?.[1];
+    const box = /^MISE_VERSION=\$\{MISE_VERSION:-([^}]+)\}$/m.exec(fs.readFileSync("deploy/box/install-box.sh", "utf8"))?.[1];
 
     expect(box, "install-box.sh's default").toMatch(/^\d+\.\d+\.\d+$/);
     expect(String(named(job, INSTALL)?.with?.["version"])).toBe(box);
@@ -8063,6 +8063,55 @@ describe("the runner package is published from a tag push", () => {
   });
 
   /**
+   * The service host's assets (#856, ADR 0013): the deploy bundle and its
+   * digest, packed by the script `ci.yml` runs on every change, and the
+   * cumulative `release-manifest.json` the release-notes script writes in
+   * manifest mode. Packed before the publish, so a failure ships nothing, and
+   * ungated, so a re-run on a published tag still attaches them; the Release
+   * step uploads each only where it is missing, beside the npm tarball's two.
+   */
+  it("packs the deploy bundle and the release manifest, and attaches them beside the tarball", () => {
+    const steps = stepsOf(FILE);
+    const service = steps.findIndex((s) => s.id === "service");
+    const publish = steps.findIndex((s) => /npm publish/.test(s.run ?? ""));
+    const release = steps.findIndex((s) => /gh release upload/.test(s.run ?? ""));
+    const run = steps[service]?.run ?? "";
+    const upload = steps[release]?.run ?? "";
+
+    expect(service).toBeGreaterThan(steps.findIndex((s) => s.id === "version"));
+    expect(service).toBeLessThan(publish);
+    expect(steps[service]?.if).toBeUndefined();
+    expect(steps[service]?.env?.["VERSION"]).toBe("${{ steps.version.outputs.version }}");
+    expect(steps[service]?.env?.["TAG"]).toBe("${{ github.ref_name }}");
+    expect(run).toContain('bundle=$(node scripts/deploy-bundle.ts "$VERSION" "$assets")');
+    expect(run).toContain('node scripts/release-notes.ts --manifest "$TAG" > "${assets}/release-manifest.json"');
+    expect(run).toContain('"bundle=${bundle}"');
+    expect(run).toContain('"manifest=${assets}/release-manifest.json"');
+
+    expect(steps[release]?.env?.["BUNDLE"]).toBe("${{ steps.service.outputs.bundle }}");
+    expect(steps[release]?.env?.["MANIFEST"]).toBe("${{ steps.service.outputs.manifest }}");
+    expect(upload).toContain('for file in "$TARBALL" "${TARBALL}.sha256" "$BUNDLE" "${BUNDLE}.sha256" "$MANIFEST"; do');
+    expect(upload).toContain('if grep -qxF "$name" <<< "$attached"; then');
+    expect(upload.match(/gh release upload/g)).toHaveLength(1);
+  });
+
+  /**
+   * A re-run whose first run attached the deploy bundle but not its digest
+   * (fu-096c2947): the bundle packed again need not be the same bytes (a
+   * later Node's `gzipSync`, a runner's `git archive`), so the digest is
+   * written from the attached bundle, downloaded, before anything is uploaded.
+   */
+  it("writes the bundle's digest from an attached bundle on a re-run", () => {
+    const upload = stepsOf(FILE).find((s) => /gh release upload/.test(s.run ?? ""))?.run ?? "";
+    const download = upload.indexOf('gh release download "$TAG" --pattern "$bundle_name" --dir "$bundle_dir" --clobber');
+
+    expect(upload).toContain('bundle_name=$(basename "$BUNDLE")');
+    expect(download).toBeGreaterThan(upload.indexOf('if grep -qxF "$bundle_name" <<< "$attached"; then'));
+    expect(upload.indexOf('sha256sum "$bundle_name" > "${bundle_name}.sha256"')).toBeGreaterThan(download);
+    expect(upload.indexOf("for file in")).toBeGreaterThan(download);
+  });
+
+  /**
    * The Release steps name no repository or owner: the repository and the tag
    * come from the run's own context, so the workflow reads the same in a fork.
    */
@@ -8175,6 +8224,102 @@ describe("the runner package is published from a tag push", () => {
     // on a truncated history answers confidently and wrongly.
     const checkout = stepsOf(FILE).find((s) => (s.uses ?? "").startsWith("actions/checkout"));
     expect(checkout?.with?.["fetch-depth"]).toBe(0);
+  });
+});
+
+/**
+ * `ci.yml`'s packaging guards (#856): the npm tarball still carries no test
+ * and no deploy script, and the deploy tree ships as the Release's deploy
+ * bundle instead, packed here by the script `publish.yml` packs it with, so a
+ * change that breaks the bundle is red before a tag.
+ */
+describe("CI guards both packages", () => {
+  const FILE = path.join(WORKFLOW_DIR, "ci.yml");
+
+  it("keeps tests and deploy scripts out of the npm tarball", () => {
+    const guard = stepsOf(FILE).find((s) => (s.run ?? "").includes("npm pack --dry-run"));
+    const run = guard?.run ?? "";
+
+    expect(run).toContain("/^deploy\\//.test(p)");
+    expect(run).toContain("/(^|\\/)tests?\\//.test(p)");
+    expect(run).toContain("exit 1");
+  });
+
+  it("packs the deploy bundle with publish.yml's script and checks its digest", () => {
+    const steps = stepsOf(FILE);
+    const bundle = steps.find((s) => (s.run ?? "").includes("scripts/deploy-bundle.ts"));
+    const run = bundle?.run ?? "";
+
+    expect(bundle?.if).toBeUndefined();
+    expect(run).toContain("set -euo pipefail");
+    expect(run).toContain('bundle=$(node scripts/deploy-bundle.ts "$version" "${RUNNER_TEMP}/service")');
+    expect(run).toContain("sha256sum -c");
+    expect(steps.findIndex((s) => s === bundle)).toBeGreaterThan(steps.findIndex((s) => s.run === "npm ci"));
+  });
+
+  /**
+   * The shellcheck step (#858), run with a `shellcheck` that records what it
+   * is handed: every shell script of the deploy tree at any depth, the front
+   * door, `lib.sh`, the host adapters and their scripts, the box's scripts and
+   * the compatibility shims, and one with no `.sh` whose first line names
+   * bash, such as the box's root-run control helper; nothing else.
+   */
+  describe("runs shellcheck over every script of the deploy tree", () => {
+    const shellcheck = (cwd: string): string[] => {
+      const step = stepsOf(FILE).find((s) => s.name === "The deploy scripts pass shellcheck");
+      const bin = fs.mkdtempSync(path.join(os.tmpdir(), "ci-shellcheck-"));
+      try {
+        const handed = path.join(bin, "handed");
+        fs.writeFileSync(path.join(bin, "shellcheck"), `#!/usr/bin/env bash\nprintf '%s\\n' "$@" >"${handed}"\n`, { mode: 0o755 });
+        execFileSync("bash", ["-c", step?.run ?? "exit 1"], {
+          cwd,
+          stdio: "ignore",
+          timeout: SUBPROCESS_TIMEOUT,
+          env: { PATH: `${bin}:${process.env["PATH"] ?? ""}` },
+        });
+        return fs.readFileSync(handed, "utf8").split("\n").filter(Boolean);
+      } finally {
+        fs.rmSync(bin, { recursive: true, force: true });
+      }
+    };
+
+    it("hands it every .sh file under deploy/, as the tree holds them, and the box's control helper, which has no .sh (#860)", () => {
+      const handed = shellcheck(process.cwd());
+      const tree = [
+        ...(fs.readdirSync("deploy", { recursive: true, withFileTypes: true }) as fs.Dirent[])
+          .filter((entry) => entry.isFile() && entry.name.endsWith(".sh"))
+          .map((entry) => path.join(entry.parentPath, entry.name)),
+        "deploy/box/agent-box-ctl",
+      ].sort();
+
+      expect(handed[0]).toBe("-S");
+      expect(handed.slice(2)).toEqual(tree);
+      for (const file of ["deploy/agent-service.sh", "deploy/lib.sh", "deploy/host/unraid.sh", "deploy/host/unraid/upgrade.sh", "deploy/box/install-box.sh", "deploy/box/agent-box-ctl", "deploy/unraid/upgrade.sh"]) {
+        expect(handed).toContain(file);
+      }
+    });
+
+    it("hands it a script with no .sh whose first line names bash, and leaves other files out", () => {
+      const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ci-shellcheck-tree-"));
+      try {
+        const files: Record<string, string> = {
+          "deploy/agent-service.sh": "#!/usr/bin/env bash\n",
+          "deploy/box/agent-box-ctl": "#!/usr/bin/env bash\n",
+          "deploy/box/sbin-helper": "#!/bin/bash\n",
+          "deploy/unraid/README.md": "# Deploying\n",
+          "deploy/agent-service.conf.example": "#BOX_IP=\n",
+          "deploy/box/notes": "bash is mentioned here, not on a first line\n",
+        };
+        for (const [file, text] of Object.entries(files)) {
+          fs.mkdirSync(path.dirname(path.join(scratch, file)), { recursive: true });
+          fs.writeFileSync(path.join(scratch, file), text);
+        }
+
+        expect(shellcheck(scratch).slice(2)).toEqual(["deploy/agent-service.sh", "deploy/box/agent-box-ctl", "deploy/box/sbin-helper"]);
+      } finally {
+        fs.rmSync(scratch, { recursive: true, force: true });
+      }
+    });
   });
 });
 

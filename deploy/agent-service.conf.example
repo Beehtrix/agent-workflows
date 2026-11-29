@@ -1,11 +1,19 @@
 # agent-service.conf: the settings of one deployment of the service on Unraid.
 #
-# Copy this file to agent-service.conf beside the scripts, on each machine they
-# run on (Unraid's /boot/config/agent-service/, and beside the box's copies),
-# and change what differs from the defaults. Every script reads it as shell
-# before its own defaults, so anything left out here keeps the default the
-# script names. agent-service.conf is git-ignored: it holds your network's
-# layout, not secrets. Secrets are typed at prompts or generated, never set here.
+# Copy this file to agent-service.conf beside agent-service.sh, at the top of
+# the deploy tree (Unraid's /boot/config/agent-service/), and beside the box's
+# copies of box/'s scripts, and change what differs from the defaults. Every
+# script reads it as shell before its own defaults, so anything left out here
+# keeps the default the script names. agent-service.conf is git-ignored: it
+# holds your network's layout, not secrets. Secrets are typed at prompts or
+# generated, never set here.
+
+# --- The host -----------------------------------------------------------------
+
+# The host adapter agent-service.sh hands its subcommands to: host/<name>.sh.
+# Unset, it is unraid on an Unraid server (one with /etc/unraid-version), and
+# refused on any other host.
+#HOST_ADAPTER=unraid
 
 # --- Unraid -------------------------------------------------------------------
 
@@ -59,7 +67,9 @@
 #PACKAGE_NAME=@<scope>/agent-workflows
 
 # The box's admin account, which upgrade.sh logs in as over ssh and which may
-# sudo. No default: upgrade.sh refuses without it.
+# sudo. No default: upgrade.sh refuses without it. install-box.sh gives it the
+# box's control helper, agent-box-ctl, and nothing else, with no sudo password
+# (never root or WORKER_USER, which it refuses), so an upgrade asks for none.
 #BOX_SSH_USER=
 
 # The private key for that login, where ssh's default one is not it. Host keys
@@ -81,6 +91,18 @@
 # The dispatcher's container, which upgrade.sh asks the worker's held door
 # from, with the WORKER_SECRET set in it.
 #CONTAINER=agent-dispatcher
+
+# --- Scheduled upgrades: agent-service.sh upgrade --auto -----------------------
+
+# What --auto tells the operator through: a command, run with three arguments,
+# the severity (normal, warning or alert), a subject and a body, and nothing on
+# its stdin. None of them holds a secret. Unset, it is Unraid's own notifier,
+# UNRAID_NOTIFY, where that is executable, so the notification goes to the
+# agents set up in Settings > Notification Settings; elsewhere it is printed. Each
+# event is told once a version: what was told is remembered in
+# STATE_DIR/agent-service-notified.
+#NOTIFY_CMD=/boot/config/agent-service/notify-me.sh
+#UNRAID_NOTIFY=/usr/local/emhttp/webGui/scripts/notify
 
 # --- The box ------------------------------------------------------------------
 

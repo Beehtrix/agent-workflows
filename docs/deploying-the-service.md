@@ -56,7 +56,7 @@ Whatever the machine, the service needs:
 
 **The box's packages serve every repository on it.** One box runs every repository's setup and
 agent, so what is installed on it is one set, installed once, not one per repository. The base
-`deploy/unraid/install-box.sh` installs includes `python3-venv`, so a Python repository's setup can
+`deploy/box/install-box.sh` installs includes `python3-venv`, so a Python repository's setup can
 build a virtualenv in the checkout (`python3 -m venv .venv`; the system Python refuses installs, and
 has no `pip`); `check-box.sh` fails on a box without it. The base includes **mise** too, at
 `/usr/local/bin/mise`, pinned by `MISE_VERSION` in `agent-service.conf` (default in
@@ -80,13 +80,19 @@ serving every repository on the box:
 - **`EGRESS_EXTRA_HOSTS`**: host names let through as exact matches, for what no preset covers. A
   value that is not a plain host name (a scheme, a port, a path, a wildcard) is refused.
 
-To apply a change, edit `agent-service.conf` and re-run `install-box.sh` (after an upgrade, the
-copy in the box's home is the release's own, which `upgrade.sh` put there): it refuses a bad value
+To apply a change, edit `agent-service.conf` and re-run `install-box.sh`, through
+`agent-service.sh upgrade --sync-box <version>` on Unraid, which runs the release's own copy (on a
+box with the control helper the upgrade copies nothing to the box's home, so `~/install-box.sh`
+there may be stale): it refuses a bad value
 before it changes anything, writes the proxy's allowlist (`/etc/tinyproxy/allowlist`) whole as
 the base plus what the settings ask for, and restarts `tinyproxy` only when the list changed.
 `upgrade-box.sh` touches neither packages nor the proxy. `check-box.sh` fails for a package or
 host the settings ask for that the box lacks. A line added to the allowlist by hand is dropped by
-the next `install-box.sh`: set it in `agent-service.conf` instead.
+the next `install-box.sh`: set it in `agent-service.conf` instead. `install-box.sh` keeps the box's
+settings in `/etc/agent-service/box.conf`, root's, which its control helper reads (#860, below)
+and which it reads itself before the conf beside it: on a box with the helper, which an upgrade
+copies no conf to, edit them there, with `sudo`, and re-run `install-box.sh` through
+`agent-service.sh upgrade --sync-box <version>`.
 
 ### Installing the package
 
@@ -880,20 +886,23 @@ App's page; the id is the one the run's directory is named for and its `summary.
 Review, fix and update-branch post no run link on the service. The id is no credential: a token is
 minted only for a request signed with the shared secret.
 
-The run index, `deploy/unraid/runs.sh`, lists the runs on the worker's machine from their
-summaries. Run it there as root, as `check-box.sh` is, since `WORK_DIR` is the worker user's alone:
-`sudo bash runs.sh` prints the 20 most recent runs, newest first, one line each: when it started,
-its job id, its workflow, the repository and number, `ok` or `FAILED` and how each phase ended,
-and how long it took (to when its summary was written). `sudo bash runs.sh 50` lists 50, and
-`sudo bash runs.sh <id>` prints that run's directory and its phases in full, or says no run has
-the id. A run with no `summary.json`, or one that does not parse, is listed as such: a run that
+The run index, `deploy/box/runs.sh`, lists the runs on the worker's machine from their
+summaries. Run it there as root, as `check-box.sh` is, since `WORK_DIR` is the worker user's alone.
+On a box with the control helper (#860) that is `sudo agent-box-ctl runs`, which runs the copy the
+last install put in `/usr/local/lib/agent-service`; an upgrade copies nothing to such a box's
+home, so a `~/runs.sh` there is whatever the box last had. On a box from before the helper it is
+`sudo bash runs.sh`, the copy the upgrade puts in the box's home. Either prints the 20 most recent
+runs, newest first, one line each: when it started, its job id, its workflow, the repository and
+number, `ok` or `FAILED` and how each phase ended, and how long it took (to when its summary was
+written). Given `50` it lists 50, and given a run's `<id>` it prints that run's directory and its
+phases in full, or says no run has the id. A run with no `summary.json`, or one that does not parse, is listed as such: a run that
 died before it wrote its summary is the one you are most likely looking for. It reads only the
 summaries, so it prints no log text and no token, and nothing outside `WORK_DIR/runs`.
 
-What the loop is running now is `deploy/unraid/status.sh`, run on Unraid as root, beside
-`check-unraid.sh`: `bash /boot/config/agent-service/status.sh` prints the dispatcher container's
+What the loop is running now is `agent-service.sh status` (`deploy/host/unraid/status.sh`), run on
+Unraid as root, beside the check: `bash /boot/config/agent-service/agent-service.sh status` prints the dispatcher container's
 state, whether the worker answers and the jobs it holds in the order they arrived, and the jobs and
-the items at `SCAN_DISPATCH_LIMIT` that the dispatcher's state file records. `status.sh 50` lists
+the items at `SCAN_DISPATCH_LIMIT` that the dispatcher's state file records. `agent-service.sh status 50` lists
 50 of each rather than 20. The worker is asked at its held door from inside the dispatcher's
 container, as `upgrade.sh` asks it: the question names no dispatcher instance, so the worker drops
 nothing for it, and the shared secret stays in the container. Each part it cannot reach (the
@@ -1093,8 +1102,8 @@ argument:
 agent-workflows fleet-check
 ```
 
-On the worked example's Unraid server that is `deploy/unraid/fleet-check.sh`, which runs it in the
-dispatcher's container (*A worked example*, below).
+On the worked example's Unraid server that is `agent-service.sh fleet-check`
+(`deploy/host/unraid/fleet-check.sh`), which runs it in the dispatcher's container (*A worked example*, below).
 
 **What it checks:** every repository of every installation the dispatcher serves, the App owner's
 and the ones `EXTRA_OWNERS` lists. One whose `AGENT_ORCHESTRATOR` is `service` gets `doctor`'s own
@@ -1133,6 +1142,58 @@ holds this table equal to `FLEET_CHECK` in `service/settings.ts`.
 | `GITHUB_APP_ID` | required | | the App's ID, as the dispatcher's |
 | `GITHUB_APP_PRIVATE_KEY_FILE` | required | | a path to the App's private key, in PEM, as the dispatcher's |
 | `EXTRA_OWNERS` | optional | `""` | the accounts, comma-separated, whose installations are checked besides the App owner's, as the dispatcher serves them |
+
+## The update check
+
+Before an upgrade, ask what it involves: the **update check** (#857, ADR 0013) compares the
+installed package's version with the latest GitHub Release of the repository it is released from,
+and lists every `Adopter-Action` of every release after the installed one up to and including the
+latest, so a jump over several releases misses none. Run it wherever the package is installed (on
+a host with no Node of its own, in the dispatcher's container), with no token:
+
+```bash
+agent-workflows check-update          # for a person
+agent-workflows check-update --json   # for a script
+```
+
+On the worked example's Unraid server that is `agent-service.sh check-update [--json]`, which runs
+it in the dispatcher's container while it runs, and otherwise in a throwaway container of the
+dispatcher's image with the installed package mounted read-only and no settings in it; either way
+no secret is printed or put on a command line, and its output and exit code are the subcommand's.
+
+**How it asks.** Two tokenless HTTPS requests, neither to the REST API, whose unauthenticated limit
+is 60 requests an hour per address: a `HEAD` of `https://github.com/<owner>/<repo>/releases/latest`,
+whose redirect's `Location` names the latest tag, and, only where that is newer than the installed
+version, a download of that release's `release-manifest.json` (#856), which holds every release's
+actions, each with its scope. It reads and writes nothing else.
+
+**What it prints:** the installed and latest versions, the latest release's URL, and one status:
+
+- `up-to-date`: no release is newer than the installed version.
+- `clean-update`: a newer release, and no release after the installed one up to it carries an
+  `Adopter-Action`; upgrading is all there is to do.
+- `action-required`: a newer release, and one or more actions to read first, each under its
+  release's version and URL, with its scope (`Per box`, `Per App`, `Per repository`, or none) and
+  the commit and pull request it came from.
+
+With `--json` it prints one JSON object instead, and nothing else on stdout: `installedVersion`,
+`latestVersion`, `status`, `releaseUrl`, and `adopterActions`, oldest release first, each with its
+`version`, `scope` (`per-box`, `per-app`, `per-repository` or `unscoped`), `text`, `commit` and,
+where there is one, `pullRequest`.
+
+It **exits** `0` whenever the check was made, whatever the status, `1` where it could not be (the
+redirect named no `v<major>.<minor>.<patch>` release, the manifest is missing or not one, or GitHub
+could not be reached), so a failed check is never read as up to date, and `2` given any argument but
+`--json`.
+
+### Settings
+
+Read from the environment. `tests/service/settings.test.ts` holds this table equal to
+`CHECK_UPDATE` in `service/settings.ts`.
+
+| Setting | Kind | Default | Meaning |
+|---|---|---|---|
+| `PACKAGE_SOURCE` | optional | `""` | the `<owner>/<repo>` whose Releases are checked, as the deploy scripts' own; empty is the installed package's `repository` field (`github:jeffwlawson/agent-workflows` in this package, so a fork that publishes its own release sets it), and where that names no github.com repository the check is refused |
 
 ## Restarts and outages
 
@@ -1182,9 +1243,11 @@ holds this table equal to `FLEET_CHECK` in `service/settings.ts`.
 One deployment, recorded so it can be rebuilt; nothing in it is in the package's code. The
 dispatcher runs on an Unraid server; the worker runs in a VM on it, the *agent box*, which is the
 wall between the agents and the NAS (#364). GitHub reaches the dispatcher through Tailscale Funnel.
-The scripts that build, upgrade and check it are in [`deploy/unraid/`](../deploy/unraid/README.md),
-with this deployment's own values in an `agent-service.conf` beside them; they are not part of the
-package.
+The scripts that build, upgrade and check it are the deploy tree, [`deploy/`](../deploy/unraid/README.md)
+(ADR 0011, ADR 0013): the front door `agent-service.sh`, run as `agent-service.sh <subcommand>`, with
+`lib.sh` beside it, the Unraid adapter in `host/`, the box's scripts in `box/`, and, in `unraid/`,
+compatibility shims at the old script names that forward to it. This deployment's own values are in
+an `agent-service.conf` beside `agent-service.sh`; none of it is part of the package.
 
 ```text
 GitHub ─► Funnel :10000 ─► Unraid 127.0.0.1:8790/github   dispatcher (container, host network)
@@ -1323,21 +1386,76 @@ the Funnel.
 **Upgrading both** is one command, run as root on Unraid, and needs no token:
 
 ```bash
-bash /boot/config/agent-service/upgrade.sh [--now] <version>
+bash /boot/config/agent-service/agent-service.sh upgrade [--now] [--sync-box] [--no-fleet-check] latest|<version>
+bash /boot/config/agent-service/agent-service.sh upgrade --auto [--no-fleet-check]
 ```
 
-It downloads the release's tarball and its `.sha256` once, on Unraid (the tokenless install,
-above, from the repository `PACKAGE_SOURCE` names in `agent-service.conf`), checks it, and copies
-it to the box over ssh as `BOX_SSH_USER`, with the box's `upgrade-box.sh`, `check-box.sh`, the run
-index `runs.sh` and `install-box.sh`, each where it is beside it, and the conf, where the digest is
-checked again. `install-box.sh` is copied and not run: the upgrade installs no packages and leaves
-the proxy alone, and the copy makes a later `sudo bash ~/install-box.sh <version>`, where a release
-asks for one, run that release's script. Then it
+(`upgrade.sh`, the compatibility shim, takes the same and runs the same. `--auto`, for a schedule,
+is under *Upgrading on a schedule*, below.)
+
+`latest` is the version the update check names ([*The update check*](#the-update-check)), asked
+in the dispatcher's container as `agent-service.sh check-update` asks it; where a release since the
+installed one asks for an adopter action, it says so and goes on, so read them first. Where the
+dispatcher has the latest installed already, it installs and restarts nothing: it runs both checks
+and says both machines already run it, or fails naming the `upgrade <version>` that installs it on
+both.
+
+First it brings the host's deploy tree to the release's: it downloads `agent-service-<version>.tgz`
+and its `.sha256` (#856), checks the digest, and, where any script in it differs from the one
+here, writes each such file in place (a new file renamed onto the old) and starts again on the new
+scripts, once: the run it starts is given `--reexec`, which updates nothing again, and the version
+this run resolved, so a `latest` is not asked again and a release published in between is not
+installed with the scripts of the one before it. A refusal after that says the deploy scripts were
+updated, not that nothing changed. Only the files
+the bundle holds are written, never `agent-service.conf`, `known_hosts` or `BOX_SSH_KEY`'s key. A
+bundle that does not match its digest, or holds anything outside `deploy/`, stops the run before a
+script or a service is touched. A release published before the bundle (its download answers `404`)
+keeps the scripts the host has, which then install that release's package, so a rollback across
+that line still runs.
+
+Then it downloads the release's tarball and its `.sha256` on Unraid (the tokenless install,
+above, from the repository `PACKAGE_SOURCE` names in `agent-service.conf`) and checks it. Where the
+box has its **control helper** (#860, ADR 0013), the box downloads and checks the release itself
+and nothing is copied to it: `install-box.sh` installs `/usr/local/sbin/agent-box-ctl`, root's and
+mode 755, the box's scripts it runs in `/usr/local/lib/agent-service`, and its settings in
+`/etc/agent-service/box.conf`, root's and mode 644, and, where `BOX_SSH_USER` is set, gives that
+account the helper alone with no `sudo` password, by `/etc/sudoers.d/agent-workflows-upgrade`,
+which `visudo -c` checks before it is put in place (where `visudo` refuses it, the run stops with
+no rule written). The upgrade asks `sudo -n -l` on the box whether it may run it, and where it
+may, every box step is the helper's subcommand: `install <version>`, `restart <version>`, `check`,
+and with `--sync-box`, `sync-box <version>`. The helper refuses any other argument, an option or a
+path character with exit 2 before it does anything; reads the repository and the package's name
+from `box.conf`, never from the caller, whose environment it drops; downloads the tarball and the
+deploy bundle over https only and checks both against their `.sha256` before it writes anything;
+then updates itself and the box's scripts from the bundle (a release from before the bundle keeps
+them) and installs the package. So a box admin account that is taken over can run only the
+helper, and the helper installs nothing that account can write. The `worker` user gets no `sudo`
+at all: `install-box.sh` refuses a `BOX_SSH_USER` that is it, or root.
+
+On a box from before the helper, the upgrade says so in one line, naming `--sync-box`, and goes
+on as before: it copies the tarball to the box over ssh as `BOX_SSH_USER`, with the box's `upgrade-box.sh`, `check-box.sh`, the run
+index `runs.sh` and `install-box.sh`, each where it is in `box/`, and the conf, where the digest is
+checked again. `install-box.sh` is run only with `--sync-box`, below: without it the upgrade
+installs no packages and leaves the proxy alone. The helper is copied beside it, since it installs
+it. A step a release asks for on the box is `agent-service.sh upgrade --sync-box <version>`, not a
+`sudo bash ~/install-box.sh` of its own: on a box with the helper nothing is copied to its home,
+so that copy is whatever the box last had.
+
+With `--sync-box`, the worker's restart is the box's whole install instead: `install-box.sh` at
+the version (the helper's `sync-box`, which runs the verified bundle's copy, or the copied one
+under `sudo` on a box without the helper), which brings the box's packages, mise, proxy and helper
+to the release, the step a `Per box:` adopter action asks for, and restarts the worker, after the
+wait and before the dispatcher, as the restart would. `install-box.sh` asks for a secret only where
+the worker's settings lack it, and needs a terminal only then, so over ssh it runs as it is. One
+run with `--sync-box` on a box from before the helper installs it. Then it
 installs on both with neither service touched, waits for the worker to hold no job, restarts the
 worker and straight after it the dispatcher, and runs both check scripts, failing where their versions or the shared secret's fingerprints differ.
+Where they match, it runs the fleet check, read-only, as `agent-service.sh fleet-check` runs it
+([*The fleet check*](#the-fleet-check)), and ends with its exit code: a repository's finding is
+reported and the upgrade is kept. `--no-fleet-check` skips it.
 
-A run asks for the box's ssh password once (not at all with a key) and for its `sudo` password
-once, so run it from a terminal. It opens one ssh connection that every later ssh and scp of the
+A run asks for the box's ssh password once (not at all with a key) and, on a box without the
+helper, for its `sudo` password once, so run it from a terminal. It opens one ssh connection that every later ssh and scp of the
 run shares, its socket in a private directory under the system temp directory (`/boot` is FAT and
 cannot hold one), and hands the `sudo` password to each `sudo` on the box on its stdin, never on a
 command line, in output or in a file. A key `BOX_SSH_KEY` names is used through a mode 600 copy in
@@ -1367,8 +1485,8 @@ Between the two restarts the dispatcher gets 409 from the worker, its scan's dis
 the script says for how many seconds. The
 restarted dispatcher's own scan dispatches the dropped jobs again. Where the worker's restart fails, it
 stops before restarting the dispatcher, and where any step stops it prints the commands that
-finish the job, or the way back: `upgrade.sh` at the earlier version, which installs it on the box
-first. Its halves, `upgrade-unraid.sh` and
+finish the job, or the way back: `agent-service.sh upgrade` at the earlier version, which installs
+it on the box first. Its halves, `upgrade-unraid.sh` and
 `upgrade-box.sh`, each install a tarball they are handed and can still be run alone, to recover or
 roll back one machine. A release published before its tarball was attached to it cannot be rolled
 back to by script: none of these scripts installs a release without its tarball.
@@ -1376,8 +1494,9 @@ back to by script: none of these scripts installs a release without its tarball.
 **The upgrade routine** turns "every repository at once" into "every repository checked at once".
 After every upgrade of both:
 
-1. Upgrade: `bash /boot/config/agent-service/upgrade.sh <version>`, as above.
-2. Run the fleet check: `bash /boot/config/agent-service/fleet-check.sh`, as root on Unraid. It
+1. Upgrade: `bash /boot/config/agent-service/agent-service.sh upgrade latest` (or `<version>`), as above.
+2. Read the fleet check the upgrade ends with, or, after `--no-fleet-check`, run it:
+   `bash /boot/config/agent-service/agent-service.sh fleet-check`, as root on Unraid. It
    runs `fleet-check` in the dispatcher's container with the settings already set there, so no
    secret is printed, written or put on a command line, and takes no argument
    ([*The fleet check*](#the-fleet-check)). Read each repository's line; a missing label is one
@@ -1386,10 +1505,73 @@ After every upgrade of both:
 3. Add `agent:setup-check` to an open issue in each repository on the service, and read each
    report ([*The setup check*](#the-setup-check)): it runs the repository's setup and its verify
    command on the box, as a real job would.
-4. On a failure, roll back, `bash /boot/config/agent-service/upgrade.sh <earlier version>`, and
+4. On a failure, roll back, `bash /boot/config/agent-service/agent-service.sh upgrade <earlier version>`, and
    file an issue naming the release, the repository and what broke.
 
 The routine starts no setup check by itself; each is a label a person adds.
+
+**Moving an existing box onto the control helper**, once, so no upgrade asks for a password
+again: on Unraid, copy the release's deploy tree to `/boot/config/agent-service/` (keeping
+`agent-service.conf` and `known_hosts`), set `BOX_SSH_KEY` in `agent-service.conf` to a key the
+box's `BOX_SSH_USER` accepts, and run, from a terminal,
+
+```bash
+bash /boot/config/agent-service/agent-service.sh upgrade --sync-box <version>
+```
+
+naming the release, not `latest`: `latest` is asked of the dispatcher's installed package, and a
+package from before the update check (v0.9.20 or older) has no `check-update`, so the run refuses.
+It asks for the box's `sudo` password one last time, and its `install-box.sh` installs
+`/usr/local/sbin/agent-box-ctl`, `/etc/agent-service/box.conf` and
+`/etc/sudoers.d/agent-workflows-upgrade`. Check with `agent-service.sh check-update`, then an
+`agent-service.sh upgrade latest` that asks for nothing.
+
+**Upgrading on a schedule** is `agent-service.sh upgrade --auto` (#862, ADR 0013): the same
+upgrade to the latest release, for an Unraid User Script, a `systemd.timer` or `cron`, with
+nobody at it. Schedule it only once a manual `upgrade latest` asks for nothing. On Unraid, a User
+Script on a schedule of your choosing (daily, say) holding
+
+```bash
+bash /boot/config/agent-service/agent-service.sh upgrade --auto
+```
+
+It asks for nothing: ssh runs in batch mode, and a box without the control helper is refused with
+an alert, never a password prompt. Each run, in order:
+
+- **Up to date**: it exits `0` and prints nothing.
+- **Any `Adopter-Action`** between the installed version and the latest, of any scope (`Per box:`,
+  `Per App:`, `Per repository:` or none): it changes nothing on either machine, tells a `warning`
+  listing the version and each action as `check-update` prints them, and exits `0`. A person
+  does each action and upgrades by hand (`--sync-box` for a `Per box:` one); a box's base is never
+  changed unattended.
+- **The worker holds a job** on its held door: it changes nothing and exits `0`, without waiting
+  `IDLE_WAIT_MINUTES`; the next run tries again. An interactive upgrade still waits. It asks
+  again once both machines have the release installed, before restarting either; where the
+  worker took a job meanwhile, it installs the version the dispatcher had again on both, which
+  both still run, restarts neither and exits `0`, telling nothing and leaving the release for the
+  next run. Where it cannot ask then, it does the same and refuses, as below.
+- **A step fails once a package is installed** (an install, a restart, either check, the
+  versions or the shared secret's fingerprints): it rolls both machines back to the version the
+  dispatcher had. Before either service is restarted, that is installing it again on both,
+  restarting neither, so it waits for nothing. After a restart, it is the same upgrade at that
+  version, keeping this tree's scripts and restarting without waiting. Then it tells an `alert` naming the
+  failure and whether the rollback worked, and exits `1`. Later runs do not try that version
+  again; upgrade to it by hand, or wait for the next release. A rollback needs the earlier
+  release's tarball, as any rollback does.
+- **Both match**: it runs the fleet check. Where it passes, it tells `normal` and exits `0`; where
+  it finds a problem or cannot read a repository, it keeps the upgrade, tells a `warning` with the
+  repositories that are not `ok`, and exits with the fleet check's code.
+- **A refusal** (a setting missing, the dispatcher's container not answering, `check-update`
+  failing) changes nothing, tells an `alert` and exits `2`.
+
+**Its notifications** go to `NOTIFY_CMD` in `agent-service.conf`: a command run with the
+severity (`normal`, `warning` or `alert`), a subject and a body as its three arguments. Unset, on
+Unraid it is Unraid's own `/usr/local/emhttp/webGui/scripts/notify`, where that is executable,
+so they reach the agents in *Settings > Notification Settings*; elsewhere they are printed. Each
+event is told once a version: what was told is kept in `agent-service-notified` in the
+dispatcher's state folder (`STATE_DIR`), so a held release warns once, not on every run. A
+notification that could not be sent is not recorded, so the next run sends it. None carries a
+secret: each is versions, the actions' text, the checks' findings and the fleet check's lines.
 
 **After a reboot the chain comes back on its own**, as #374 showed with the prototype, the same
 chain of units and scripts: the array

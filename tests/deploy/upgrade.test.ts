@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -6,12 +6,15 @@ import * as path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { SUBPROCESS_TIMEOUT } from "../../vitest.config.js";
+import { copyDeployTree, deployFile, deployFiles, relocatedBoxCtl } from "./tree.js";
 
 /**
- * `deploy/unraid/upgrade.sh` run end to end with both machines stubbed (#575).
+ * `deploy/host/unraid/upgrade.sh`, the Unraid adapter's upgrade, run end to
+ * end with both machines stubbed (#575), through the compatibility shims in
+ * `unraid/` (ADR 0013).
  *
- * The scripts are copied into a scratch directory as they would sit in
- * `/boot/config/agent-service/`, beside two stand-in check scripts that print
+ * The deploy tree is copied into a scratch directory, `svc/`, as it would sit
+ * in `/boot/config/agent-service/`, with two stand-in check scripts that print
  * the `INFO` lines the real ones end their sections with. `curl` serves the
  * release from a folder, `scp` copies into a folder standing for the box
  * admin's home, `ssh` runs its command there with `sudo` a pass-through, and
@@ -27,7 +30,6 @@ import { SUBPROCESS_TIMEOUT } from "../../vitest.config.js";
  * URL, headers and body, in `state/held-requests`.
  */
 
-const DEPLOY = path.join(import.meta.dirname, "..", "..", "deploy", "unraid");
 const NAME = "@jeffwlawson/agent-workflows";
 const TARBALL = "jeffwlawson-agent-workflows-1.2.3.tgz";
 const INSTALLED_PATH = path.join("node_modules", ...NAME.split("/"), "package.json");
@@ -55,7 +57,16 @@ const STUBS: Record<string, string> = {
   // The box's sudo, wanting a password on stdin as `sudo -S -p ''` reads it,
   // unless its command names FAKE_SUDO_NOPASSWD. Each password it reads is
   // counted in state/sudo-reads.
+  // sudo -n is the box's NOPASSWD rule for agent-box-ctl (#860), there where
+  // FAKE/box-ctl is, the helper as withBoxCtl lays it out, and run as it.
   sudo: `
+if [ "$1" = -n ]; then
+  if [ ! -f "$FAKE/box-ctl" ]; then echo "sudo: a password is required" >&2; exit 1; fi
+  if [ "$2" = -l ]; then [ "$3" = /usr/local/sbin/agent-box-ctl ] && echo "$3"; exit; fi
+  [ "$2" = /usr/local/sbin/agent-box-ctl ] || { echo "sudo: a password is required" >&2; exit 1; }
+  shift 2
+  exec bash "$FAKE/box-ctl" "$@"
+fi
 if [ "$1" != -S ] || [ "$2" != -p ] || [ "$3" != "" ]; then echo "sudo: not -S -p ''" >&2; exit 1; fi
 shift 3
 case " $* " in *" \${FAKE_SUDO_NOPASSWD:-@none@} "*) exec "$@" ;; esac
@@ -63,14 +74,16 @@ IFS= read -r password || true
 if [ "$password" != '${SUDO_PASSWORD}' ]; then echo "sudo: a password is required" >&2; exit 1; fi
 echo read >>"$FAKE/state/sudo-reads"
 exec "$@"`,
+  // With -w, as lib.sh's fetch asks, it prints the status instead of failing.
   curl: `
-out= url=
+out= url= status=
 while [ $# -gt 0 ]; do
-  case "$1" in -o|--proto|--proto-redir) [ "$1" = -o ] && out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac
+  case "$1" in -o|--proto|--proto-redir) [ "$1" = -o ] && out=$2; shift 2 ;; -w) status=1; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac
 done
 src="$FAKE/release/$(basename "$url")"
-[ -f "$src" ] || exit 22
-cp "$src" "$out"`,
+if [ ! -f "$src" ]; then if [ -n "$status" ]; then printf 404; exit 0; fi; exit 22; fi
+cp "$src" "$out"
+if [ -n "$status" ]; then printf 200; fi`,
   scp: `${SSH_KEY_MODE}
 files=()
 while [ $# -gt 1 ]; do
@@ -138,12 +151,22 @@ case "$1" in
       esac
     done
     if [ -n "\${FAKE_UNRAID_INSTALL_FAIL:-}" ]; then exit 1; fi
+    # FAKE_UNRAID_INSTALL_FAIL_ON fails the install of the one tarball it names.
+    if [ "$(basename "$tgz")" = "\${FAKE_UNRAID_INSTALL_FAIL_ON:-}" ]; then exit 1; fi
     name=$(sed -n 's/.*"name": *"\\([^"]*\\)".*/\\1/p' "$tgz")
     mkdir -p "$pkg/node_modules/$name" && cp "$tgz" "$pkg/node_modules/$name/package.json" ;;
   restart)
     if [ -n "\${FAKE_DISPATCHER_RESTART_FAIL:-}" ]; then exit 1; fi
     installed >"$FAKE/state/dispatcher-running" ;;
   exec)
+    # The adapter's check-update answers from check-update.json, with the
+    # CLI's version line on stderr as --json writes it, and the fleet check
+    # with FAKE_FLEET_STATUS.
+    case " $* " in
+      *" check-update --json "*) echo "agent-workflows 1.2.3: check-update" >&2; cat "$FAKE/check-update.json"; exit "\${FAKE_CHECK_UPDATE_STATUS:-0}" ;;
+      *" check-update "*) cat "$FAKE/check-update.txt"; exit "\${FAKE_CHECK_UPDATE_STATUS:-0}" ;;
+      *" fleet-check "*) echo "fleet-check: every repository ok"; exit "\${FAKE_FLEET_STATUS:-0}" ;;
+    esac
     shift 3
     WORKER_URL=http://box.example:8787/jobs WORKER_SECRET='${SECRET}' exec "$1" --import "file://$FAKE/fetch.mjs" "\${@:2}" ;;
   rm) rm -rf "$c" ;;
@@ -157,6 +180,7 @@ case "$1" in
     [ "$4" = agent-dispatcher ] && [ -d "$c" ] || { echo "Error: No such object: $4" >&2; exit 1; }
     case "$3" in
       *StartedAt*) echo 2026-10-31T00:00:00Z ;;
+      *State.Status*) echo running ;;
       *State.Running*) echo true ;;
       *Config.Image*) cat "$c/image" ;;
       *NetworkMode*) cat "$c/network" ;;
@@ -220,9 +244,13 @@ const DISPATCHER_CMD = "node /app/pkg/node_modules/@jeffwlawson/agent-workflows/
  */
 type Container = "clean" | "before-state" | "other-image" | "missing";
 
+// FAKE_BROKEN_VERSION is a release whose dispatcher, once it runs, reports another secret.
 const CHECK_UNRAID = `#!/usr/bin/env bash
-echo "  INFO  dispatcher version: $(cat "$FAKE/state/dispatcher-running") (the box's check prints the worker's: they must match)"
-echo "  INFO  shared secret fingerprint: \${FAKE_FP_UNRAID:-0123456789abcdef} (the box's check prints its own: they must match)"
+running=$(cat "$FAKE/state/dispatcher-running")
+fp=\${FAKE_FP_UNRAID:-0123456789abcdef}
+if [ "$running" = "\${FAKE_BROKEN_VERSION:-}" ]; then fp=ffffffffffffffff; fi
+echo "  INFO  dispatcher version: $running (the box's check prints the worker's: they must match)"
+echo "  INFO  shared secret fingerprint: $fp (the box's check prints its own: they must match)"
 exit "\${FAKE_CHECK_UNRAID_STATUS:-0}"
 `;
 // With no terminal on the box's end of ssh, its lines arrive as written.
@@ -266,6 +294,8 @@ interface Setup {
   readonly container?: Container;
   /** service.env as it is; unset, as install-unraid.sh writes it, or without STATE_FILE for a container made before it. */
   readonly serviceEnv?: string;
+  /** The version both machines have installed and run; unset, 1.2.2. */
+  readonly installed?: string;
 }
 
 /** Writes the container the stubbed docker answers inspect from, as `docker run -d` would leave it. */
@@ -298,20 +328,20 @@ afterAll(() => {
 const setUp = (setup: Setup = {}): string => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-upgrade-"));
   scratches.push(root);
-  for (const dir of ["unraid", "box-home", "bin", "state", "release", "stage", "opt", "home"]) {
+  for (const dir of ["box-home", "bin", "state", "release", "stage", "opt", "home"]) {
     fs.mkdirSync(path.join(root, dir));
   }
-  for (const script of ["upgrade.sh", "upgrade-unraid.sh", "upgrade-box.sh", "dispatcher-container.sh", "install-unraid.sh"]) {
-    fs.copyFileSync(path.join(DEPLOY, script), path.join(root, "unraid", script));
-  }
-  fs.writeFileSync(path.join(root, "unraid", "check-unraid.sh"), CHECK_UNRAID);
-  fs.writeFileSync(path.join(root, "unraid", "check-box.sh"), CHECK_BOX);
+  // The deploy tree as the host keeps it, but for the box's optional scripts,
+  // which a test copies in where it wants them.
+  copyDeployTree(path.join(root, "svc"), ["box/runs.sh", "box/install-box.sh"]);
+  fs.writeFileSync(path.join(root, "svc", "host", "unraid", "check-unraid.sh"), CHECK_UNRAID);
+  fs.writeFileSync(path.join(root, "svc", "box", "check-box.sh"), CHECK_BOX);
   fs.writeFileSync(path.join(root, "fetch.mjs"), FAKE_FETCH);
   // The terminal the operator types the box's sudo password at.
   fs.writeFileSync(path.join(root, "tty"), `${SUDO_PASSWORD}\n`);
   if (setup.held !== undefined) fs.writeFileSync(path.join(root, "held-answers.json"), JSON.stringify(setup.held));
   fs.writeFileSync(
-    path.join(root, "unraid", "agent-service.conf"),
+    path.join(root, "svc", "agent-service.conf"),
     [
       `APPDATA=${root}/appdata`,
       `PREFIX=${root}/opt`,
@@ -331,11 +361,11 @@ const setUp = (setup: Setup = {}): string => {
   for (const prefix of ["appdata/pkg", "opt"]) {
     const installed = path.join(root, prefix, INSTALLED_PATH);
     fs.mkdirSync(path.dirname(installed), { recursive: true });
-    if (setup.fresh !== true) fs.writeFileSync(installed, pkgJson("1.2.2", setup.installedExtra ?? ""));
+    if (setup.fresh !== true) fs.writeFileSync(installed, pkgJson(setup.installed ?? "1.2.2", setup.installedExtra ?? ""));
   }
   // The dispatcher's install prefix, whose one dependency is the package.
   if (setup.fresh !== true) {
-    fs.writeFileSync(path.join(root, "appdata", "pkg", "package.json"), `{\n  "dependencies": {\n    "${NAME}": "1.2.2"\n  }\n}\n`);
+    fs.writeFileSync(path.join(root, "appdata", "pkg", "package.json"), `{\n  "dependencies": {\n    "${NAME}": "${setup.installed ?? "1.2.2"}"\n  }\n}\n`);
   }
   const container = setup.container ?? "clean";
   const serviceEnv = setup.serviceEnv ?? (container === "before-state" ? SERVICE_ENV_BEFORE_STATE : SERVICE_ENV);
@@ -343,8 +373,8 @@ const setUp = (setup: Setup = {}): string => {
   fs.writeFileSync(path.join(root, "appdata", "service.env"), serviceEnv, { mode: 0o600 });
   fs.writeFileSync(path.join(root, "appdata", "app.pem"), "the App's key\n", { mode: 0o600 });
   writeContainer(root, container, serviceEnv);
-  fs.writeFileSync(path.join(root, "state", "dispatcher-running"), "1.2.2\n");
-  fs.writeFileSync(path.join(root, "state", "worker-running"), "1.2.2\n");
+  fs.writeFileSync(path.join(root, "state", "dispatcher-running"), `${setup.installed ?? "1.2.2"}\n`);
+  fs.writeFileSync(path.join(root, "state", "worker-running"), `${setup.installed ?? "1.2.2"}\n`);
   const tarball = pkgJson("1.2.3");
   fs.writeFileSync(path.join(root, "release", TARBALL), tarball);
   const digest = setup.digest ?? createHash("sha256").update(tarball).digest("hex");
@@ -352,7 +382,7 @@ const setUp = (setup: Setup = {}): string => {
   return root;
 };
 
-const run = (root: string, env: Record<string, string> = {}, args: readonly string[] = ["1.2.3"]) => runScript(root, "upgrade.sh", args, env);
+const run = (root: string, env: Record<string, string> = {}, args: readonly string[] = ["1.2.3"]) => runScript(root, "unraid/upgrade.sh", args, env);
 
 /**
  * Runs `script` as `spawnSync` did, but without blocking the worker, so the
@@ -364,7 +394,7 @@ const runScript = async (root: string, script: string, args: readonly string[], 
   const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = execFile(
       "bash",
-      [path.join(root, "unraid", script), ...args],
+      [path.join(root, "svc", script), ...args],
       {
         encoding: "utf8",
         timeout: SUBPROCESS_TIMEOUT,
@@ -409,6 +439,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
     expect(status).toBe(0);
     expect(output).not.toMatch(/token/i);
     expect(calls.filter((call) => call.startsWith("curl")).map((call) => call.split(" ").at(-1))).toEqual([
+      "https://github.com/owner/repo/releases/download/v1.2.3/agent-service-1.2.3.tgz",
       `https://github.com/owner/repo/releases/download/v1.2.3/${TARBALL}`,
       `https://github.com/owner/repo/releases/download/v1.2.3/${TARBALL}.sha256`,
     ]);
@@ -430,7 +461,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
 
     expect(status).toBe(0);
     const downloads = calls.filter((call) => call.startsWith("curl "));
-    expect(downloads).toHaveLength(2);
+    expect(downloads).toHaveLength(3);
     for (const call of downloads) expect(call).toContain("--proto =https --proto-redir =https");
   });
 
@@ -442,8 +473,8 @@ describe("upgrade.sh", { concurrent: true }, () => {
     expect(calls.filter((call) => call.startsWith("docker restart"))).toEqual([]);
     expect(running(root, "dispatcher")).toBe("1.2.2");
     expect(output).toContain("the dispatcher was not restarted");
-    expect(output).toMatch(/ssh -o UserKnownHostsFile=\S+\/unraid\/known_hosts -o StrictHostKeyChecking=accept-new -t admin@box\.example 'sudo bash ~\/upgrade-box\.sh --restart 1\.2\.3'/);
-    expect(output).toContain(`bash ${root}/unraid/upgrade-unraid.sh --restart 1.2.3`);
+    expect(output).toMatch(/ssh -o UserKnownHostsFile=\S+\/svc\/known_hosts -o StrictHostKeyChecking=accept-new -t admin@box\.example 'sudo bash ~\/upgrade-box\.sh --restart 1\.2\.3'/);
+    expect(output).toContain(`bash ${root}/svc/host/unraid/upgrade-unraid.sh --restart 1.2.3`);
     expect(output).not.toContain("got 409 from the worker, for about");
   });
 
@@ -453,7 +484,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
 
     expect(status).toBe(1);
     expect(running(root, "worker")).toBe("1.2.3");
-    expect(output).toContain(`Fix the cause, then finish on Unraid: bash ${root}/unraid/upgrade-unraid.sh --restart 1.2.3`);
+    expect(output).toContain(`Fix the cause, then finish on Unraid: bash ${root}/svc/host/unraid/upgrade-unraid.sh --restart 1.2.3`);
     expect(output).not.toContain("got 409 from the worker, for about");
   });
 
@@ -464,7 +495,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
     expect(status).toBe(1);
     expect(calls.filter((call) => /^(systemctl|docker) restart/.test(call))).toEqual([]);
     expect(installed(root, "opt")).toBe("1.2.3");
-    expect(output).toContain(`To put the box back instead: bash ${root}/unraid/upgrade.sh 1.2.2.`);
+    expect(output).toContain(`To put the box back instead: bash ${root}/svc/agent-service.sh upgrade 1.2.2.`);
     // An earlier release may carry no tarball, and no script installs one of those.
     expect(output).toContain("older release may not.\nA release published before its tarball was attached to it cannot be rolled back to by script.");
     expect(output).not.toContain("install-box.sh");
@@ -478,7 +509,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
 
     expect(status).toBe(1);
     expect(calls.filter((call) => call.startsWith("docker"))).toEqual([]);
-    expect(output).toContain(`To put the box back instead: bash ${root}/unraid/upgrade.sh 1.2.2.`);
+    expect(output).toContain(`To put the box back instead: bash ${root}/svc/agent-service.sh upgrade 1.2.2.`);
     expect(output).toContain("cannot be rolled back to by script.");
     expect(output).not.toContain("install-box.sh");
   });
@@ -494,33 +525,33 @@ describe("upgrade.sh", { concurrent: true }, () => {
     expect(touches(calls)).toEqual([]);
   });
 
-  it("copies the run index to the box where it is beside the script", async () => {
+  it("copies the run index to the box where it is in box/", async () => {
     const root = setUp();
-    fs.copyFileSync(path.join(DEPLOY, "runs.sh"), path.join(root, "unraid", "runs.sh"));
+    fs.copyFileSync(deployFile("box/runs.sh"), path.join(root, "svc", "box", "runs.sh"));
     const { status, output } = await run(root);
 
     expect(status).toBe(0);
     expect(output).toContain(`Copied ${TARBALL} ${TARBALL}.sha256 upgrade-box.sh check-box.sh runs.sh agent-service.conf to `);
-    expect(fs.readFileSync(path.join(root, "box-home", "runs.sh"), "utf8")).toBe(fs.readFileSync(path.join(DEPLOY, "runs.sh"), "utf8"));
+    expect(fs.readFileSync(path.join(root, "box-home", "runs.sh"), "utf8")).toBe(fs.readFileSync(deployFile("box/runs.sh"), "utf8"));
   });
 
-  it("copies install-box.sh to the box where it is beside the script, and runs it nowhere", async () => {
+  it("copies install-box.sh and the helper it installs to the box where it is in box/, and runs it nowhere", async () => {
     const root = setUp();
-    fs.copyFileSync(path.join(DEPLOY, "install-box.sh"), path.join(root, "unraid", "install-box.sh"));
+    fs.copyFileSync(deployFile("box/install-box.sh"), path.join(root, "svc", "box", "install-box.sh"));
     const { status, output, calls } = await run(root);
 
     expect(status).toBe(0);
-    expect(output).toContain(`Copied ${TARBALL} ${TARBALL}.sha256 upgrade-box.sh check-box.sh install-box.sh agent-service.conf to `);
-    expect(fs.readFileSync(path.join(root, "box-home", "install-box.sh"))).toEqual(fs.readFileSync(path.join(DEPLOY, "install-box.sh")));
+    expect(output).toContain(`Copied ${TARBALL} ${TARBALL}.sha256 upgrade-box.sh check-box.sh install-box.sh agent-box-ctl agent-service.conf to `);
+    expect(fs.readFileSync(path.join(root, "box-home", "install-box.sh"))).toEqual(fs.readFileSync(deployFile("box/install-box.sh")));
     // Copied for a person to run when a release says to: no command sent to the box names it.
     const named = calls.filter((call) => /^(ssh|scp) /.test(call) && call.includes("install-box.sh"));
     expect(named).toHaveLength(1);
     expect(named[0]).toMatch(/^scp /);
   });
 
-  it("upgrades without install-box.sh beside the script, copying the rest", async () => {
+  it("upgrades without install-box.sh in box/, copying the rest", async () => {
     const root = setUp();
-    fs.rmSync(path.join(root, "unraid", "install-box.sh"), { force: true });
+    fs.rmSync(path.join(root, "svc", "box", "install-box.sh"), { force: true });
     const { status, output } = await run(root);
 
     expect(status).toBe(0);
@@ -614,7 +645,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
       expect(output).toContain("The worker holds no job now, after about 1 minutes.");
       expect(held(root)).toHaveLength(4);
       expect(sleeps(calls)).toEqual(["sleep 30", "sleep 30", "sleep 30"]);
-      const lastAsked = calls.findLastIndex((call) => call.startsWith("docker exec"));
+      const lastAsked = calls.findLastIndex((call) => call.startsWith("docker exec -i"));
       expect(restarts(calls)).toHaveLength(2);
       expect(calls.findIndex((call) => call.startsWith("systemctl restart"))).toBeGreaterThan(lastAsked);
       expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.3", "1.2.3"]);
@@ -649,7 +680,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
       const { status, output, calls } = await run(root, {}, ["--now", "1.2.3"]);
 
       expect(status).toBe(0);
-      expect(calls.filter((call) => call.startsWith("docker exec"))).toEqual([]);
+      expect(calls.filter((call) => call.startsWith("docker exec -i"))).toEqual([]);
       expect(held(root)).toEqual([]);
       expect(output).toContain("--now: not asking the worker");
       expect(restarts(calls)).toHaveLength(2);
@@ -661,7 +692,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
 
       expect(status).toBe(2);
       expect(output).toContain("Usage: bash ");
-      expect(output).toContain("[--now] <version>");
+      expect(output).toContain("[--now] [--sync-box] [--no-fleet-check] latest|<version>");
       expect(calls).toEqual([]);
     });
 
@@ -734,7 +765,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
     expect(remote.length).toBeGreaterThan(0);
     for (const call of remote) {
       expect(call).toContain(`-o UserKnownHostsFile=`);
-      expect(call).toMatch(/UserKnownHostsFile=\S+\/unraid\/known_hosts /);
+      expect(call).toMatch(/UserKnownHostsFile=\S+\/svc\/known_hosts /);
       expect(call).toContain("-o StrictHostKeyChecking=accept-new");
       expect(call).not.toContain(".ssh");
       expect(call).not.toContain("StrictHostKeyChecking=no");
@@ -779,7 +810,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
       expect(mode).toBe("700");
       expect(dir).toBe(path.dirname(controlPath(calls.find((call) => / -M /.test(call)) ?? "") ?? ""));
       expect(path.dirname(dir ?? "")).toBe(os.tmpdir());
-      expect(dir?.startsWith(path.join(root, "unraid"))).toBe(false);
+      expect(dir?.startsWith(path.join(root, "svc"))).toBe(false);
       expect(dir?.startsWith("/boot")).toBe(false);
       expect(fs.existsSync(dir ?? "")).toBe(false);
       expect(calls.filter((call) => / -O exit /.test(call))).toHaveLength(1);
@@ -801,7 +832,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
 
       expect(status).toBe(0);
       // The install, the restart and the check each ran sudo, which read it.
-      const sudos = calls.filter((call) => call.startsWith("sudo "));
+      const sudos = calls.filter((call) => call.startsWith("sudo -S "));
       expect(sudos.map((call) => call.split(" ").slice(0, 5).join(" "))).toEqual([
         "sudo -S -p  bash",
         "sudo -S -p  bash",
@@ -845,10 +876,10 @@ describe("upgrade.sh", { concurrent: true }, () => {
 
     it("uses a mode 600 copy of the key BOX_SSH_KEY names for every ssh and scp, removed at the end, the original untouched", async () => {
       const root = setUp();
-      const key = path.join(root, "unraid", "box_key");
+      const key = path.join(root, "svc", "box_key");
       fs.writeFileSync(key, "a private key\n", { mode: 0o644 });
       fs.chmodSync(key, 0o644);
-      const conf = path.join(root, "unraid", "agent-service.conf");
+      const conf = path.join(root, "svc", "agent-service.conf");
       fs.appendFileSync(conf, `BOX_SSH_KEY=${key}\n`);
       const { status, output, calls } = await run(root);
 
@@ -872,9 +903,9 @@ describe("upgrade.sh", { concurrent: true }, () => {
 
     it("pastes the original key, not the copy, into the commands that finish", async () => {
       const root = setUp();
-      const key = path.join(root, "unraid", "box_key");
+      const key = path.join(root, "svc", "box_key");
       fs.writeFileSync(key, "a private key\n");
-      fs.appendFileSync(path.join(root, "unraid", "agent-service.conf"), `BOX_SSH_KEY=${key}\n`);
+      fs.appendFileSync(path.join(root, "svc", "agent-service.conf"), `BOX_SSH_KEY=${key}\n`);
       const { status, output } = await run(root, { FAKE_WORKER_RESTART_FAIL: "1" });
 
       expect(status).toBe(1);
@@ -922,8 +953,8 @@ describe("upgrade.sh", { concurrent: true }, () => {
     const { status, calls } = await run(root);
 
     expect(status).toBe(0);
-    expect(calls.find((call) => call.startsWith("curl"))).toMatch(
-      new RegExp(`https://github\\.com/owner/repo/releases/download/v1\\.2\\.3/${TARBALL}$`),
+    expect(calls.filter((call) => call.startsWith("curl")).map((call) => call.split(" ").at(-1))).toContain(
+      `https://github.com/owner/repo/releases/download/v1.2.3/${TARBALL}`,
     );
   });
 
@@ -938,7 +969,7 @@ describe("upgrade.sh", { concurrent: true }, () => {
 
   it("refuses without BOX_SSH_USER, naming it", async () => {
     const root = setUp();
-    const conf = path.join(root, "unraid", "agent-service.conf");
+    const conf = path.join(root, "svc", "agent-service.conf");
     fs.writeFileSync(conf, fs.readFileSync(conf, "utf8").replace("BOX_SSH_USER=admin\n", ""));
     const { status, output, calls } = await run(root);
 
@@ -971,6 +1002,464 @@ describe("upgrade.sh", { concurrent: true }, () => {
   });
 });
 
+const BUNDLE = "agent-service-1.2.3.tgz";
+
+/** Every file of the host's deploy tree, `svc/`, by its path, with its bytes. */
+const hostTree = (root: string): Record<string, string> => {
+  const dir = path.join(root, "svc");
+  const files = (fs.readdirSync(dir, { recursive: true, withFileTypes: true }) as fs.Dirent[]).filter((entry) => entry.isFile());
+  return Object.fromEntries(
+    files.map((entry) => {
+      const file = path.join(entry.parentPath, entry.name);
+      return [path.relative(dir, file), fs.readFileSync(file, "utf8")];
+    }).sort(([a], [b]) => (a ?? "").localeCompare(b ?? "")),
+  );
+};
+
+/**
+ * Attaches a deploy bundle to the fake release: the host's tree as it stands
+ * (its stand-in checks included, so the run it starts again still runs them),
+ * without the operator's files, changed by `edit`, with its `.sha256`, or
+ * `digest` in its place.
+ */
+const attachBundle = (root: string, edit: (deploy: string) => void = () => {}, digest?: string): void => {
+  const top = fs.mkdtempSync(path.join(root, "bundle-"));
+  const deploy = path.join(top, "deploy");
+  fs.cpSync(path.join(root, "svc"), deploy, { recursive: true });
+  for (const own of ["agent-service.conf", "known_hosts", "box_key"]) fs.rmSync(path.join(deploy, own), { force: true });
+  edit(deploy);
+  const archive = path.join(root, "release", BUNDLE);
+  execFileSync("tar", ["-czf", archive, "-C", top, "deploy"], { timeout: SUBPROCESS_TIMEOUT });
+  const sha = digest ?? createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
+  fs.writeFileSync(`${archive}.sha256`, `${sha}  ${BUNDLE}\n`);
+};
+
+/** The host's own files, which no bundle may overwrite. */
+const operatorFiles = (root: string): void => {
+  fs.writeFileSync(path.join(root, "svc", "known_hosts"), "box.example ssh-ed25519 the-box's-key\n");
+  fs.writeFileSync(path.join(root, "svc", "box_key"), "the operator's private key\n");
+  fs.appendFileSync(path.join(root, "svc", "agent-service.conf"), `BOX_SSH_KEY=${root}/svc/box_key\n`);
+};
+
+/** A change to a deploy script a release makes: a line that says it ran. */
+const markScript = (deploy: string, script: string): void => {
+  const file = path.join(deploy, script);
+  const [shebang, ...rest] = fs.readFileSync(file, "utf8").split("\n");
+  fs.writeFileSync(file, [shebang, `echo "the release's ${script} ran"`, ...rest].join("\n"));
+};
+
+const bundleDownloads = (calls: readonly string[]): string[] => calls.filter((call) => call.startsWith("curl ") && call.endsWith(`/${BUNDLE}`));
+
+describe("the deploy bundle on an upgrade (#859)", { concurrent: true }, () => {
+  it("updates the host's scripts from the verified bundle, keeping its conf, known_hosts and key, and starts again on them once", async () => {
+    const root = setUp();
+    operatorFiles(root);
+    const before = hostTree(root);
+    attachBundle(root, (deploy) => {
+      markScript(deploy, "box/upgrade-box.sh");
+      markScript(deploy, "host/unraid/upgrade-unraid.sh");
+      fs.writeFileSync(path.join(deploy, "a-new-file.txt"), "new in this release\n");
+      // Files the host keeps, which a bundle never replaces.
+      fs.writeFileSync(path.join(deploy, "agent-service.conf"), "BOX_IP=elsewhere\n");
+      fs.writeFileSync(path.join(deploy, "known_hosts"), "elsewhere ssh-ed25519 another-key\n");
+    });
+    const { status, output, calls } = await run(root);
+
+    expect(output).toContain("Both machines run 1.2.3 and share the secret.");
+    expect(status).toBe(0);
+    expect(output).toContain(`Updated 3 deploy script(s) from ${BUNDLE}: a-new-file.txt box/upgrade-box.sh host/unraid/upgrade-unraid.sh.`);
+    expect(output.match(/Starting again on the updated scripts: agent-service\.sh upgrade --reexec 1\.2\.3/g)).toHaveLength(1);
+    expect(output.match(/--reexec: these are the scripts this upgrade updated/g)).toHaveLength(1);
+    // The bundle is fetched once: the run started again fetches nothing more of it.
+    expect(bundleDownloads(calls)).toHaveLength(1);
+    // The run started again ran the release's scripts, on both machines.
+    expect(output).toContain("the release's host/unraid/upgrade-unraid.sh ran");
+    expect(output).toContain("the release's box/upgrade-box.sh ran");
+    const after = hostTree(root);
+    for (const own of ["agent-service.conf", "known_hosts", "box_key"]) expect(after[own]).toBe(before[own]);
+    expect(after["a-new-file.txt"]).toBe("new in this release\n");
+    expect(after["box/upgrade-box.sh"]).toContain("the release's box/upgrade-box.sh ran");
+    expect(fs.readdirSync(path.join(root, "svc")).filter((file) => file.endsWith(".new"))).toEqual([]);
+    expect(fs.readdirSync(path.join(root, "stage"))).toEqual([]);
+  });
+
+  it("with --reexec, updates nothing and starts nothing again, though the bundle's scripts differ", async () => {
+    const root = setUp();
+    attachBundle(root, (deploy) => markScript(deploy, "box/upgrade-box.sh"));
+    const before = hostTree(root);
+    const { status, output, calls } = await run(root, {}, ["--reexec", "1.2.3"]);
+
+    expect(status).toBe(0);
+    expect(output).toContain("--reexec: these are the scripts this upgrade updated, so they are not updated again.");
+    expect(output).not.toContain("Starting again");
+    expect(bundleDownloads(calls)).toEqual([]);
+    expect(hostTree(root)).toEqual(before);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.3", "1.2.3"]);
+  });
+
+  it("starts again on the resolved version, not on latest, so check-update is asked once (#872)", async () => {
+    const root = setUp();
+    checkUpdate(root, "1.2.2", "1.2.3", "clean-update");
+    attachBundle(root, (deploy) => markScript(deploy, "box/upgrade-box.sh"));
+    const { status, output, calls } = await run(root, {}, ["--no-fleet-check", "latest"]);
+
+    expect(status).toBe(0);
+    expect(output).toContain("Starting again on the updated scripts: agent-service.sh upgrade --reexec --no-fleet-check 1.2.3");
+    expect(calls.filter((call) => call.includes(" check-update --json"))).toHaveLength(1);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.3", "1.2.3"]);
+  });
+
+  it("where the dispatcher has the latest already, starts again on it still installing and restarting nothing (#872)", async () => {
+    const root = setUp({ installed: "1.2.3" });
+    checkUpdate(root, "1.2.3", "1.2.3", "up-to-date");
+    attachBundle(root, (deploy) => markScript(deploy, "box/upgrade-box.sh"));
+    const { status, output, calls } = await run(root, {}, ["latest"]);
+
+    expect(output).toContain("Starting again on the updated scripts: agent-service.sh upgrade --reexec --current 1.2.3");
+    expect(output).toContain("Both machines already run 1.2.3 and share the secret: nothing to upgrade, and neither service was restarted.");
+    expect(status).toBe(0);
+    expect(calls.filter((call) => call.includes(" check-update --json"))).toHaveLength(1);
+    expect(touches(calls)).toEqual([]);
+    expect(output).not.toContain("== Installing");
+  });
+
+  it("after starting again, a refusal says the deploy scripts were updated rather than that nothing changed (#872)", async () => {
+    const root = setUp({ digest: "0".repeat(64) });
+    attachBundle(root, (deploy) => markScript(deploy, "box/upgrade-box.sh"));
+    const { status, output } = await run(root);
+
+    expect(status).toBe(2);
+    expect(output).toContain("does not match its .sha256");
+    expect(output).toContain("The deploy scripts here were updated to 1.2.3's; no package was installed and no service was touched on either machine.");
+    expect(output).not.toContain("Nothing was changed on either machine.");
+  });
+
+  it("goes on with the scripts it has where the bundle's are the same", async () => {
+    const root = setUp();
+    attachBundle(root);
+    const before = hostTree(root);
+    const { status, output, calls } = await run(root);
+
+    expect(status).toBe(0);
+    expect(output).toContain(`The deploy scripts in ${BUNDLE} are this host's already.`);
+    expect(output).not.toContain("Starting again");
+    expect(bundleDownloads(calls)).toHaveLength(1);
+    expect(hostTree(root)).toEqual(before);
+  });
+
+  it("stops before any script or service is touched when the bundle does not match its .sha256", async () => {
+    const root = setUp();
+    attachBundle(root, (deploy) => markScript(deploy, "box/upgrade-box.sh"), "0".repeat(64));
+    const before = hostTree(root);
+    const { status, output, calls } = await run(root);
+
+    expect(status).toBe(2);
+    expect(output).toContain(`The downloaded ${BUNDLE} does not match its .sha256.`);
+    expect(output).toContain("no package was installed and no service was touched on either machine");
+    expect(hostTree(root)).toEqual(before);
+    expect(touches(calls)).toEqual([]);
+    expect(calls.filter((call) => /^(ssh|scp) /.test(call))).toEqual([]);
+    expect(fs.readdirSync(path.join(root, "stage"))).toEqual([]);
+  });
+
+  it("refuses a bundle holding anything outside deploy/, writing none of it", async () => {
+    const root = setUp();
+    const top = fs.mkdtempSync(path.join(root, "bundle-"));
+    fs.cpSync(path.join(root, "svc"), path.join(top, "deploy"), { recursive: true });
+    fs.writeFileSync(path.join(top, "elsewhere.sh"), "echo planted\n");
+    const archive = path.join(root, "release", BUNDLE);
+    execFileSync("tar", ["-czf", archive, "-C", top, "deploy", "elsewhere.sh"], { timeout: SUBPROCESS_TIMEOUT });
+    fs.writeFileSync(`${archive}.sha256`, `${createHash("sha256").update(fs.readFileSync(archive)).digest("hex")}  ${BUNDLE}\n`);
+    const before = hostTree(root);
+    const { status, output, calls } = await run(root);
+
+    expect(status).toBe(2);
+    expect(output).toContain(`${BUNDLE} holds something other than a deploy/ tree`);
+    expect(hostTree(root)).toEqual(before);
+    expect(touches(calls)).toEqual([]);
+  });
+
+  it("rolls back to a release from before the bundle, keeping the host's scripts, and installs its package", async () => {
+    // Both run 1.2.4; 1.2.3, the earlier release, carries its tarball and no bundle.
+    const root = setUp({ installed: "1.2.4" });
+    const before = hostTree(root);
+    const { status, output, calls } = await run(root);
+
+    expect(output).toContain(`The release has no ${BUNDLE}: it predates the deploy bundle, so this host's deploy scripts are kept as they are.`);
+    expect(output).toContain("Both machines run 1.2.3 and share the secret.");
+    expect(status).toBe(0);
+    expect(output).not.toContain("Starting again");
+    expect(hostTree(root)).toEqual(before);
+    expect([installed(root, "appdata/pkg"), installed(root, "opt")]).toEqual(["1.2.3", "1.2.3"]);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.3", "1.2.3"]);
+    expect(bundleDownloads(calls)).toHaveLength(1);
+  });
+});
+
+/**
+ * The box as install-box.sh leaves it with its control helper (#860): the
+ * helper `relocatedBoxCtl` makes, which the sudo stub runs for
+ * `sudo -n /usr/local/sbin/agent-box-ctl`, its box.conf naming the release's
+ * repository and the box's install prefix, and the box's scripts beside the
+ * link to it: the real upgrade-box.sh and runs.sh and the stand-in check.
+ */
+const withBoxCtl = (root: string): void => {
+  const box = path.join(root, "boxroot");
+  for (const dir of ["etc", "sbin", "lib"]) fs.mkdirSync(path.join(box, dir), { recursive: true });
+  fs.writeFileSync(path.join(root, "box-ctl"), relocatedBoxCtl(box, path.join(root, "bin")));
+  fs.copyFileSync(deployFile("box/agent-box-ctl"), path.join(box, "sbin", "agent-box-ctl"));
+  fs.writeFileSync(path.join(box, "etc", "box.conf"), `PACKAGE_SOURCE=owner/repo\nPACKAGE_NAME=${NAME}\nPREFIX=${root}/opt\n`, { mode: 0o644 });
+  fs.chmodSync(path.join(box, "etc", "box.conf"), 0o644);
+  fs.copyFileSync(deployFile("box/upgrade-box.sh"), path.join(box, "lib", "upgrade-box.sh"));
+  fs.copyFileSync(deployFile("box/runs.sh"), path.join(box, "lib", "runs.sh"));
+  fs.writeFileSync(path.join(box, "lib", "check-box.sh"), CHECK_BOX);
+  fs.symlinkSync(path.join(box, "etc", "box.conf"), path.join(box, "lib", "agent-service.conf"));
+};
+
+/** A stand-in install-box.sh: it says it ran and restarts the worker, as the real one does onto a new version. */
+const INSTALL_BOX = `#!/usr/bin/env bash
+echo "install-box.sh $* ran"
+systemctl restart agent-worker
+`;
+
+describe("the box's control helper on an upgrade (#860)", { concurrent: true }, () => {
+  const boxSteps = (calls: readonly string[]) => calls.filter((call) => call.startsWith("sudo ")).map((call) => call.replace(/^sudo /, ""));
+
+  it("upgrades both with no password, no terminal and nothing copied, the box downloading the release itself", async () => {
+    const root = setUp();
+    withBoxCtl(root);
+    const { status, output, calls } = await run(root, { PROMPT_TTY: path.join(root, "no-such-terminal") });
+
+    expect(output).toContain("Both machines run 1.2.3 and share the secret.");
+    expect(status).toBe(0);
+    expect(output).toContain("admin@box.example may run agent-box-ctl with no password");
+    expect(output).not.toContain("sudo password");
+    expect(output).not.toContain("--sync-box once");
+    expect(boxSteps(calls)).toEqual([
+      "-n -l /usr/local/sbin/agent-box-ctl",
+      "-n /usr/local/sbin/agent-box-ctl install 1.2.3",
+      "-n /usr/local/sbin/agent-box-ctl restart 1.2.3",
+      "-n /usr/local/sbin/agent-box-ctl check",
+    ]);
+    expect(calls.filter((call) => call.startsWith("scp "))).toEqual([]);
+    expect(fs.readdirSync(path.join(root, "box-home"))).toEqual([]);
+    // The tarball is downloaded twice: on Unraid, and by the box itself.
+    expect(calls.filter((call) => call.startsWith("curl ") && call.endsWith(`/${TARBALL}`))).toHaveLength(2);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.3", "1.2.3"]);
+    // The worker's restart, then the dispatcher's.
+    expect(touches(calls).map((call) => call.split(" ").slice(0, 2).join(" "))).toEqual(["npm install", "docker run", "systemctl restart", "docker restart"]);
+  });
+
+  it("with --sync-box, restarts the worker by the box's whole install at the version, after the wait and before the dispatcher", async () => {
+    const root = setUp();
+    withBoxCtl(root);
+    for (const file of ["runs.sh", "agent-box-ctl"]) fs.copyFileSync(deployFile(`box/${file}`), path.join(root, "svc", "box", file));
+    fs.writeFileSync(path.join(root, "svc", "box", "install-box.sh"), INSTALL_BOX);
+    // The release's bundle is this tree, so the host's scripts stay as they are.
+    attachBundle(root);
+    const { status, output, calls } = await run(root, {}, ["--sync-box", "1.2.3"]);
+
+    expect(output).toContain("Both machines run 1.2.3 and share the secret.");
+    expect(status).toBe(0);
+    expect(output).toContain("install-box.sh 1.2.3 ran");
+    expect(boxSteps(calls)).toEqual([
+      "-n -l /usr/local/sbin/agent-box-ctl",
+      "-n /usr/local/sbin/agent-box-ctl install 1.2.3",
+      "-n /usr/local/sbin/agent-box-ctl sync-box 1.2.3",
+      "-n /usr/local/sbin/agent-box-ctl check",
+    ]);
+    // The held door is asked, then the box's install restarts the worker, then the dispatcher is restarted.
+    const at = (pattern: RegExp): number => calls.findIndex((call) => pattern.test(call));
+    const asked = at(/^docker exec -i agent-dispatcher node --input-type=module/);
+    const synced = at(/^sudo -n \S+ sync-box 1\.2\.3$/);
+    expect(asked).toBeGreaterThan(-1);
+    expect(synced).toBeGreaterThan(asked);
+    expect(at(/^docker restart/)).toBeGreaterThan(synced);
+    expect(calls.filter((call) => call.startsWith("sudo -n") && call.includes(" restart "))).toEqual([]);
+  });
+
+  it("names agent-box-ctl in the commands that finish where the worker's restart fails", async () => {
+    const root = setUp();
+    withBoxCtl(root);
+    // The helper drops the caller's environment, FAKE_WORKER_RESTART_FAIL with it: the box's systemctl fails instead.
+    fs.writeFileSync(path.join(root, "bin", "systemctl"), '#!/usr/bin/env bash\necho "systemctl $*" >>"$FAKE/state/calls"\n[ "$1" != restart ]\n', { mode: 0o755 });
+    const { status, output } = await run(root);
+
+    expect(status).toBe(1);
+    expect(output).toContain("-t admin@box.example 'sudo /usr/local/sbin/agent-box-ctl restart 1.2.3'");
+    expect(output).toContain("and ssh -o");
+    expect(output).toContain("'sudo /usr/local/sbin/agent-box-ctl check'");
+    expect(running(root, "dispatcher")).toBe("1.2.2");
+  });
+
+  it("falls back to the copied scripts and sudo -S on a box without the helper, saying in one line how to install it", async () => {
+    const root = setUp();
+    const { status, output, calls } = await run(root);
+
+    expect(status).toBe(0);
+    const hints = output.split("\n").filter((line) => line.includes("--sync-box"));
+    expect(hints).toEqual(["admin@box.example cannot run /usr/local/sbin/agent-box-ctl with no password (a box from before it): asking for its sudo password instead. Run agent-service.sh upgrade --sync-box once to install it."]);
+    expect(boxSteps(calls)[0]).toBe("-n -l /usr/local/sbin/agent-box-ctl");
+    expect(boxSteps(calls).slice(1).every((call) => call.startsWith("-S -p  bash"))).toBe(true);
+    expect(output.match(/admin@box\.example's sudo password: /g)).toHaveLength(1);
+  });
+
+  it("with --sync-box on a box without the helper, runs the copied install-box.sh under sudo -S, the helper copied beside it", async () => {
+    const root = setUp();
+    for (const file of ["runs.sh", "agent-box-ctl"]) fs.copyFileSync(deployFile(`box/${file}`), path.join(root, "svc", "box", file));
+    fs.writeFileSync(path.join(root, "svc", "box", "install-box.sh"), INSTALL_BOX);
+    const { status, output, calls } = await run(root, {}, ["--sync-box", "1.2.3"]);
+
+    expect(output).toContain("Both machines run 1.2.3 and share the secret.");
+    expect(status).toBe(0);
+    expect(output).toContain("install-box.sh 1.2.3 ran");
+    expect(boxSteps(calls).slice(1).map((call) => call.replace(/^-S -p  /, ""))).toEqual([
+      `bash ${root}/box-home/upgrade-box.sh --install 1.2.3 ${root}/box-home/${TARBALL}`,
+      "bash " + root + "/box-home/install-box.sh 1.2.3",
+      `bash ${root}/box-home/check-box.sh`,
+    ]);
+    expect(fs.readFileSync(path.join(root, "box-home", "agent-box-ctl"), "utf8")).toBe(fs.readFileSync(deployFile("box/agent-box-ctl"), "utf8"));
+  });
+
+  it("refuses --sync-box, changing nothing, where install-box.sh is not in box/", async () => {
+    const root = setUp();
+    const { status, output, calls } = await run(root, {}, ["--sync-box", "1.2.3"]);
+
+    expect(status).toBe(2);
+    expect(output).toContain("install-box.sh is not in");
+    expect(touches(calls)).toEqual([]);
+  });
+});
+
+/** check-update's --json answer, as the adapter's check-update prints it in the dispatcher's container. */
+const checkUpdate = (root: string, installedVersion: string, latestVersion: string, status: string): void => {
+  fs.writeFileSync(
+    path.join(root, "check-update.json"),
+    `${JSON.stringify({ installedVersion, latestVersion, status, releaseUrl: `https://github.com/owner/repo/releases/tag/v${latestVersion}`, adopterActions: [] })}\n`,
+  );
+};
+
+describe("upgrade latest (#859)", { concurrent: true }, () => {
+  it("resolves latest through check-update, in the dispatcher's container, and moves both machines to it", async () => {
+    const root = setUp();
+    checkUpdate(root, "1.2.2", "1.2.3", "clean-update");
+    const { status, output, calls } = await run(root, {}, ["latest"]);
+
+    expect(output).toContain("The latest release is 1.2.3; the dispatcher has 1.2.2, and no release since asks for an adopter action.");
+    expect(output).toContain("Both machines run 1.2.3 and share the secret.");
+    expect(status).toBe(0);
+    expect(calls).toContain(`docker exec -e PACKAGE_SOURCE=owner/repo agent-dispatcher node /app/pkg/node_modules/${NAME}/dist/cli.js check-update --json`);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.3", "1.2.3"]);
+  });
+
+  it("says where a release since asks for an adopter action, and goes on", async () => {
+    const root = setUp();
+    checkUpdate(root, "1.2.2", "1.2.3", "action-required");
+    const { status, output } = await run(root, {}, ["latest"]);
+
+    expect(status).toBe(0);
+    expect(output).toContain("a release since asks for an adopter action.");
+    expect(output).toContain(`Read each with bash ${root}/svc/agent-service.sh check-update`);
+  });
+
+  it("restarts and installs nothing where both machines run the latest already, saying so", async () => {
+    const root = setUp({ installed: "1.2.3" });
+    checkUpdate(root, "1.2.3", "1.2.3", "up-to-date");
+    const { status, output, calls } = await run(root, {}, ["latest"]);
+
+    expect(output).toContain("Both machines already run 1.2.3 and share the secret: nothing to upgrade, and neither service was restarted.");
+    expect(status).toBe(0);
+    expect(touches(calls)).toEqual([]);
+    expect(calls.filter((call) => call.startsWith("curl ") && call.endsWith(TARBALL))).toEqual([]);
+    expect(output).not.toContain("== Installing");
+  });
+
+  it("where the dispatcher has the latest but the worker does not run it, fails naming the upgrade that mends it", async () => {
+    const root = setUp({ installed: "1.2.3" });
+    fs.writeFileSync(path.join(root, "state", "worker-running"), "1.2.2\n");
+    checkUpdate(root, "1.2.3", "1.2.3", "up-to-date");
+    const { status, output, calls } = await run(root, {}, ["latest"]);
+
+    expect(status).toBe(1);
+    expect(output).toContain("FAILED: the dispatcher runs 1.2.3 and the worker 1.2.2, not both 1.2.3.");
+    expect(output).toContain(`To install 1.2.3 on both and restart them: bash ${root}/svc/agent-service.sh upgrade 1.2.3`);
+    expect(touches(calls)).toEqual([]);
+  });
+
+  it("changes nothing where the installed version is newer than the latest release", async () => {
+    const root = setUp({ installed: "1.2.4" });
+    checkUpdate(root, "1.2.4", "1.2.3", "up-to-date");
+    const { status, output, calls } = await run(root, {}, ["latest"]);
+
+    expect(status).toBe(0);
+    expect(output).toContain("newer than the latest release, 1.2.3: there is nothing to upgrade to.");
+    expect(touches(calls)).toEqual([]);
+    expect(calls.filter((call) => /^(curl|ssh|scp) /.test(call))).toEqual([]);
+  });
+
+  it("refuses, changing nothing, where check-update cannot tell", async () => {
+    const root = setUp();
+    checkUpdate(root, "1.2.2", "1.2.3", "clean-update");
+    const { status, output, calls } = await run(root, { FAKE_CHECK_UPDATE_STATUS: "1" }, ["latest"]);
+
+    expect(status).toBe(2);
+    expect(output).toContain("Could not tell the latest release: check-update said why, above.");
+    expect(output).toContain("Nothing was changed on either machine.");
+    expect(calls.filter((call) => /^(curl|ssh|scp) /.test(call))).toEqual([]);
+  });
+});
+
+describe("the fleet check after an upgrade (#859)", { concurrent: true }, () => {
+  const fleetChecks = (calls: readonly string[]): string[] => calls.filter((call) => call.startsWith("docker exec") && call.endsWith(" fleet-check"));
+
+  it("runs fleet-check in the dispatcher's container once both machines match, after both checks", async () => {
+    const root = setUp();
+    const { status, output, calls } = await run(root);
+
+    expect(status).toBe(0);
+    expect(fleetChecks(calls)).toEqual([`docker exec agent-dispatcher node /app/pkg/node_modules/${NAME}/dist/cli.js fleet-check`]);
+    expect(output.indexOf("fleet-check: every repository ok")).toBeGreaterThan(output.indexOf("Both machines run 1.2.3 and share the secret."));
+  });
+
+  it("ends with fleet-check's exit code where it finds a problem, keeping the upgrade", async () => {
+    const root = setUp();
+    const { status, output } = await run(root, { FAKE_FLEET_STATUS: "1" });
+
+    expect(status).toBe(1);
+    expect(output).toContain("Both machines run 1.2.3, but the fleet check did not pass (it ended with 1): read its output above. The upgrade is kept.");
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.3", "1.2.3"]);
+  });
+
+  it("is skipped with --no-fleet-check", async () => {
+    const root = setUp();
+    const { status, output, calls } = await run(root, { FAKE_FLEET_STATUS: "1" }, ["--no-fleet-check", "1.2.3"]);
+
+    expect(status).toBe(0);
+    expect(fleetChecks(calls)).toEqual([]);
+    expect(output).toContain("--no-fleet-check: not running the fleet check.");
+  });
+
+  it("is not run where the two machines do not match", async () => {
+    const root = setUp();
+    const { status, calls } = await run(root, { FAKE_FP_BOX: "fedcba9876543210" });
+
+    expect(status).toBe(1);
+    expect(fleetChecks(calls)).toEqual([]);
+  });
+
+  it.each([["unraid/upgrade.sh"], ["agent-service.sh"]])("takes --now, --no-fleet-check and latest through %s", async (script) => {
+    const root = setUp();
+    checkUpdate(root, "1.2.2", "1.2.3", "clean-update");
+    const args = script === "agent-service.sh" ? ["upgrade", "--now", "--no-fleet-check", "latest"] : ["--now", "--no-fleet-check", "latest"];
+    const { status, output, calls } = await runScript(root, script, args, { HOST_ADAPTER: "unraid" });
+
+    expect(status).toBe(0);
+    expect(output).toContain("--now: not asking the worker");
+    expect(fleetChecks(calls)).toEqual([]);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.3", "1.2.3"]);
+  });
+});
+
 describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }, () => {
   /** The container as the stubbed docker holds it, one file an answer. */
   const container = (root: string): Record<string, string> | undefined => {
@@ -986,7 +1475,7 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
 
   it("recreates a container made before the state file with the /state mount and the install's options, adding STATE_FILE", async () => {
     const root = setUp({ container: "before-state" });
-    const { status, output, calls } = await runScript(root, "upgrade-unraid.sh", ["--restart", "1.2.2"]);
+    const { status, output, calls } = await runScript(root, "unraid/upgrade-unraid.sh", ["--restart", "1.2.2"]);
 
     expect(status).toBe(0);
     expect(changes(root, calls)).toEqual([
@@ -1003,7 +1492,7 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
 
   it("adds the one STATE_FILE line where service.env has none, and makes the state folder as the install does", async () => {
     const root = setUp({ container: "before-state" });
-    const { status, output, calls } = await runScript(root, "upgrade-unraid.sh", ["--restart", "1.2.2"]);
+    const { status, output, calls } = await runScript(root, "unraid/upgrade-unraid.sh", ["--restart", "1.2.2"]);
 
     expect(status).toBe(0);
     expect(serviceEnv(root)).toBe(`${SERVICE_ENV_BEFORE_STATE}STATE_FILE=/state/dispatcher.json\n`);
@@ -1015,7 +1504,7 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
 
   it("adds the line on a line of its own where service.env ends with no newline", async () => {
     const root = setUp({ container: "before-state", serviceEnv: SERVICE_ENV_BEFORE_STATE.trimEnd() });
-    const { status } = await runScript(root, "upgrade-unraid.sh", ["--restart", "1.2.2"]);
+    const { status } = await runScript(root, "unraid/upgrade-unraid.sh", ["--restart", "1.2.2"]);
 
     expect(status).toBe(0);
     expect(serviceEnv(root)).toBe(`${SERVICE_ENV_BEFORE_STATE}STATE_FILE=/state/dispatcher.json\n`);
@@ -1024,7 +1513,7 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
   it("restarts a container with no drift, removing and creating nothing, and leaves service.env byte for byte", async () => {
     const root = setUp();
     const before = container(root);
-    const { status, output, calls } = await runScript(root, "upgrade-unraid.sh", ["--restart", "1.2.2"]);
+    const { status, output, calls } = await runScript(root, "unraid/upgrade-unraid.sh", ["--restart", "1.2.2"]);
 
     expect(status).toBe(0);
     expect(changes(root, calls)).toEqual(["docker restart agent-dispatcher"]);
@@ -1037,7 +1526,7 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
 
   it("recreates a container on another image, with service.env left as it was", async () => {
     const root = setUp({ container: "other-image" });
-    const { status, output, calls } = await runScript(root, "upgrade-unraid.sh", ["--restart", "1.2.2"]);
+    const { status, output, calls } = await runScript(root, "unraid/upgrade-unraid.sh", ["--restart", "1.2.2"]);
 
     expect(status).toBe(0);
     expect(output).toContain("whose image differed");
@@ -1052,7 +1541,7 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
   it.each(["upgrade-unraid.sh", "install-unraid.sh"])("%s removes nothing, and says why, where the image is neither here nor pulled", async (script) => {
     const root = setUp({ container: "before-state" });
     const before = container(root);
-    const { status, output, calls } = await runScript(root, script, script === "install-unraid.sh" ? ["1.2.2"] : ["--restart", "1.2.2"], { FAKE_IMAGE_ABSENT: "1", FAKE_PULL_FAIL: "1" });
+    const { status, output, calls } = await runScript(root, `unraid/${script}`, script === "install-unraid.sh" ? ["1.2.2"] : ["--restart", "1.2.2"], { FAKE_IMAGE_ABSENT: "1", FAKE_PULL_FAIL: "1" });
 
     expect(status).toBe(1);
     expect(imageCalls(calls)).toEqual(["docker image", "docker pull"]);
@@ -1064,7 +1553,7 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
 
   it("pulls an image that is not here, then recreates the container", async () => {
     const root = setUp({ container: "before-state" });
-    const { status, calls } = await runScript(root, "upgrade-unraid.sh", ["--restart", "1.2.2"], { FAKE_IMAGE_ABSENT: "1" });
+    const { status, calls } = await runScript(root, "unraid/upgrade-unraid.sh", ["--restart", "1.2.2"], { FAKE_IMAGE_ABSENT: "1" });
 
     expect(status).toBe(0);
     expect(imageCalls(calls)).toEqual(["docker image", "docker pull", "docker rm", "docker run"]);
@@ -1072,7 +1561,7 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
 
   it("pulls nothing where the image is here", async () => {
     const root = setUp({ container: "before-state" });
-    const { status, calls } = await runScript(root, "upgrade-unraid.sh", ["--restart", "1.2.2"], { FAKE_PULL_FAIL: "1" });
+    const { status, calls } = await runScript(root, "unraid/upgrade-unraid.sh", ["--restart", "1.2.2"], { FAKE_PULL_FAIL: "1" });
 
     expect(status).toBe(0);
     expect(imageCalls(calls)).toEqual(["docker image", "docker rm", "docker run"]);
@@ -1091,7 +1580,7 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
 
   it("reads no terminal on Unraid's side of an upgrade", async () => {
     for (const file of ["upgrade-unraid.sh", "dispatcher-container.sh"]) {
-      const code = fs.readFileSync(path.join(DEPLOY, file), "utf8").split("\n").filter((line) => !line.trimStart().startsWith("#")).join("\n");
+      const code = fs.readFileSync(deployFile(`host/unraid/${file}`), "utf8").split("\n").filter((line) => !line.trimStart().startsWith("#")).join("\n");
       expect(code, file).not.toMatch(/\/dev\/tty|\bread -r?s?p\b/);
     }
   });
@@ -1099,7 +1588,7 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
   it("stops before the restart, naming install-unraid.sh, where there are no settings to create a container from", async () => {
     const root = setUp();
     fs.rmSync(path.join(root, "appdata", "service.env"));
-    const { status, output, calls } = await runScript(root, "upgrade-unraid.sh", ["--restart", "1.2.2"]);
+    const { status, output, calls } = await runScript(root, "unraid/upgrade-unraid.sh", ["--restart", "1.2.2"]);
 
     expect(status).toBe(1);
     expect(output).toContain(`No settings at ${root}/appdata/service.env: run install-unraid.sh 1.2.2`);
@@ -1108,8 +1597,8 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
 
   it("refuses, changing nothing, where dispatcher-container.sh is not beside it", async () => {
     const root = setUp({ container: "before-state" });
-    fs.rmSync(path.join(root, "unraid", "dispatcher-container.sh"));
-    const { status, output, calls } = await runScript(root, "upgrade-unraid.sh", ["--restart", "1.2.2"]);
+    fs.rmSync(path.join(root, "svc", "host", "unraid", "dispatcher-container.sh"));
+    const { status, output, calls } = await runScript(root, "unraid/upgrade-unraid.sh", ["--restart", "1.2.2"]);
 
     expect(status).toBe(2);
     expect(output).toContain("dispatcher-container.sh is not beside this script");
@@ -1122,8 +1611,8 @@ describe("the dispatcher's container on an upgrade (#691)", { concurrent: true }
   it.each<Container>(["before-state", "other-image", "missing"])("changes a %s container as install-unraid.sh does, reading no terminal", async (start) => {
     const upgraded = setUp({ container: start });
     const installedRoot = setUp({ container: start });
-    const upgrade = await runScript(upgraded, "upgrade-unraid.sh", ["--restart", "1.2.2"]);
-    const install = await runScript(installedRoot, "install-unraid.sh", ["1.2.2"]);
+    const upgrade = await runScript(upgraded, "unraid/upgrade-unraid.sh", ["--restart", "1.2.2"]);
+    const install = await runScript(installedRoot, "unraid/install-unraid.sh", ["1.2.2"]);
 
     expect(install.output).not.toContain("needs a terminal");
     expect(install.status).toBe(0);
@@ -1143,7 +1632,7 @@ describe("the install scripts' package, from the release's tarball (#576)", { co
     calls.filter((call) => call.startsWith("curl ")).map((call) => call.split(" ").at(-1) ?? "");
 
   describe("install-unraid.sh", () => {
-    const install = (root: string, version = "1.2.3") => runScript(root, "install-unraid.sh", [version]);
+    const install = (root: string, version = "1.2.3") => runScript(root, "unraid/install-unraid.sh", [version]);
 
     it("installs a version that is not installed from the downloaded tarball, its digest checked, asking for no token and reading no terminal", async () => {
       const root = setUp();
@@ -1225,7 +1714,7 @@ describe("the install scripts' package, from the release's tarball (#576)", { co
     // its "The package" section is run as it stands in the script, with the
     // settings and installed() it is reached with.
     const runSection = (root: string, version: string, env: Record<string, string> = {}) => {
-      const text = fs.readFileSync(path.join(DEPLOY, "install-box.sh"), "utf8");
+      const text = fs.readFileSync(deployFile("box/install-box.sh"), "utf8");
       const start = text.indexOf('echo "== The package"');
       const end = text.indexOf(`echo "== The worker's settings"`);
       expect(start).toBeGreaterThan(-1);
@@ -1233,7 +1722,7 @@ describe("the install scripts' package, from the release's tarball (#576)", { co
       const definesInstalled = /^installed\(\) .*$/m.exec(text)?.[0];
       expect(definesInstalled).toBeDefined();
       fs.writeFileSync(
-        path.join(root, "unraid", "box-package.sh"),
+        path.join(root, "svc", "box-package.sh"),
         [
           "set -euo pipefail",
           `. "$(dirname "$0")/agent-service.conf"`,
@@ -1298,8 +1787,8 @@ describe("the install scripts' package, from the release's tarball (#576)", { co
 
     it("refuses before changing anything, naming PACKAGE_SOURCE, where it is not set and the package is not at the version", async () => {
       const root = setUp({ conf: "" });
-      fs.copyFileSync(path.join(DEPLOY, "install-box.sh"), path.join(root, "unraid", "install-box.sh"));
-      const { status, output, calls } = await runScript(root, "install-box.sh", ["1.2.3"]);
+      for (const file of ["install-box.sh", "runs.sh"]) fs.copyFileSync(deployFile(`box/${file}`), path.join(root, "svc", "box", file));
+      const { status, output, calls } = await runScript(root, "box/install-box.sh", ["1.2.3"]);
 
       expect(status).toBe(2);
       expect(output).toContain("set PACKAGE_SOURCE=<owner>/<repo>");
@@ -1310,16 +1799,18 @@ describe("the install scripts' package, from the release's tarball (#576)", { co
 });
 
 describe("the deploy scripts", () => {
-  const scripts = fs.readdirSync(DEPLOY).filter((file) => file.endsWith(".sh"));
+  // Every shell script of the tree: the front door, lib.sh, the host adapters
+  // and their scripts, the box's scripts and the compatibility shims.
+  const scripts = deployFiles().filter((file) => file.endsWith(".sh"));
 
   it("use no registry token, and no doc of the deployment tells an operator to make one", async () => {
-    expect(scripts).toContain("install-unraid.sh");
-    expect(scripts).toContain("install-box.sh");
-    const doc = fs.readFileSync(path.join(DEPLOY, "..", "..", "docs", "deploying-the-service.md"), "utf8");
+    expect(scripts).toContain("host/unraid/install-unraid.sh");
+    expect(scripts).toContain("box/install-box.sh");
+    const doc = fs.readFileSync(path.join(import.meta.dirname, "..", "..", "docs", "deploying-the-service.md"), "utf8");
     const workedExample = doc.slice(doc.indexOf("## A worked example: the maintainer's Unraid server"));
     expect(workedExample).not.toBe(doc);
     const texts: [string, string][] = [
-      ...fs.readdirSync(DEPLOY).map((file): [string, string] => [file, fs.readFileSync(path.join(DEPLOY, file), "utf8")]),
+      ...deployFiles().map((file): [string, string] => [file, fs.readFileSync(deployFile(file), "utf8")]),
       ["the deployment doc's worked example", workedExample],
     ];
     for (const [file, text] of texts) {
@@ -1330,27 +1821,344 @@ describe("the deploy scripts", () => {
   });
 
   it("name a tarball wherever a half's closing advice names the other half", async () => {
-    for (const file of ["upgrade-unraid.sh", "upgrade-box.sh"]) {
-      const text = fs.readFileSync(path.join(DEPLOY, file), "utf8");
+    for (const file of ["host/unraid/upgrade-unraid.sh", "box/upgrade-box.sh"]) {
+      const text = fs.readFileSync(deployFile(file), "utf8");
       const advice = text.match(/\((upgrade-(?:box|unraid)\.sh [^,]*),/)?.[1];
-      expect(advice, file).toBe(`upgrade-${file === "upgrade-box.sh" ? "unraid" : "box"}.sh $version <tarball>`);
+      expect(advice, file).toBe(`upgrade-${file === "box/upgrade-box.sh" ? "unraid" : "box"}.sh $version <tarball>`);
     }
   });
 
   // CI's shellcheck runs without -x and knows no shell for a file with neither:
   // a script read with `.` names its shell in a directive instead (#737).
   it("name their shell on the first line, by a shebang or, for one read with ., a shellcheck directive", async () => {
-    expect(scripts).toContain("dispatcher-container.sh");
+    expect(scripts).toContain("host/unraid/dispatcher-container.sh");
+    expect(scripts).toContain("lib.sh");
+    expect(scripts).toContain("host/unraid.sh");
     for (const file of scripts) {
-      const first = fs.readFileSync(path.join(DEPLOY, file), "utf8").split("\n")[0];
+      const first = fs.readFileSync(deployFile(file), "utf8").split("\n")[0];
       expect(first, file).toMatch(/^(#!\/usr\/bin\/env bash|# shellcheck shell=bash)$/);
     }
   });
 
   it("name no owner, address or account in the orchestrator", async () => {
-    const text = fs.readFileSync(path.join(DEPLOY, "upgrade.sh"), "utf8");
+    const text = fs.readFileSync(deployFile("host/unraid/upgrade.sh"), "utf8");
     const code = text.split("\n").filter((line) => !line.trimStart().startsWith("#")).join("\n");
     expect(code).not.toMatch(/\d+\.\d+\.\d+\.\d+/);
     expect(text).not.toContain("jeffwlawson");
+  });
+});
+
+/** A release's tarball and its .sha256 in the stubbed release folder, beside 1.2.3's. */
+const attachRelease = (root: string, version: string): void => {
+  const name = TARBALL.replace("1.2.3", version);
+  const tarball = pkgJson(version);
+  fs.writeFileSync(path.join(root, "release", name), tarball);
+  fs.writeFileSync(path.join(root, "release", `${name}.sha256`), `${createHash("sha256").update(tarball).digest("hex")}  ${name}\n`);
+};
+
+describe("upgrade --auto (#862)", { concurrent: true }, () => {
+  type Notification = { readonly severity: string; readonly subject: string; readonly body: string };
+  /** NOTIFY_CMD, a stub recording each call's three arguments, NUL-separated. */
+  const NOTIFY = `printf '%s\\0%s\\0%s\\0' "$1" "$2" "$3" >>"$FAKE/state/notified"`;
+  const notifications = (root: string): Notification[] => {
+    const file = path.join(root, "state", "notified");
+    if (!fs.existsSync(file)) return [];
+    const parts = fs.readFileSync(file, "utf8").split("\0").slice(0, -1);
+    const out: Notification[] = [];
+    for (let i = 0; i < parts.length; i += 3) out.push({ severity: parts[i] ?? "", subject: parts[i + 1] ?? "", body: parts[i + 2] ?? "" });
+    return out;
+  };
+  const dedupFile = (root: string): string => path.join(root, "appdata", "state", "agent-service-notified");
+  const dedup = (root: string): string => (fs.existsSync(dedupFile(root)) ? fs.readFileSync(dedupFile(root), "utf8") : "");
+
+  /** Both machines on 1.2.2 with agent-box-ctl on the box, 1.2.3 the latest, and NOTIFY_CMD the stub, unless `conf` says otherwise. */
+  const autoSetUp = (setup: Setup & { readonly notifyCmd?: boolean; readonly boxCtl?: boolean } = {}): string => {
+    const root = setUp({ ...setup, conf: setup.conf ?? "PACKAGE_SOURCE=owner/repo" });
+    if (setup.notifyCmd !== false) {
+      fs.writeFileSync(path.join(root, "bin", "notify-cmd"), `#!/usr/bin/env bash\necho "notify-cmd $*" >>"$FAKE/state/calls"\n${NOTIFY}\n`, { mode: 0o755 });
+      fs.appendFileSync(path.join(root, "svc", "agent-service.conf"), `NOTIFY_CMD=${root}/bin/notify-cmd\n`);
+    }
+    fs.mkdirSync(path.join(root, "appdata", "state"), { recursive: true });
+    if (setup.boxCtl !== false) withBoxCtl(root);
+    attachRelease(root, "1.2.2");
+    checkUpdate(root, setup.installed ?? "1.2.2", "1.2.3", setup.installed === "1.2.3" ? "up-to-date" : "clean-update");
+    return root;
+  };
+  const auto = (root: string, env: Record<string, string> = {}, args: readonly string[] = []) =>
+    runScript(root, "agent-service.sh", ["upgrade", "--auto", ...args], { HOST_ADAPTER: "unraid", PROMPT_TTY: path.join(root, "no-such-terminal"), ...env });
+  const actionRequired = (root: string): void => {
+    fs.writeFileSync(
+      path.join(root, "check-update.json"),
+      `${JSON.stringify({
+        installedVersion: "1.2.2",
+        latestVersion: "1.2.3",
+        status: "action-required",
+        releaseUrl: "https://github.com/owner/repo/releases/tag/v1.2.3",
+        adopterActions: [{ version: "1.2.3", scope: "per-box", text: "Run install-box.sh again for the new proxy rule.", commit: "abc1234" }],
+      })}\n`,
+    );
+    fs.writeFileSync(
+      path.join(root, "check-update.txt"),
+      "Installed: 1.2.2\nLatest:    1.2.3\nStatus:    action-required: 1 adopter action(s)\n\n1.2.3 (https://github.com/owner/repo/releases/tag/v1.2.3)\n  - Per box: Run install-box.sh again for the new proxy rule. (abc1234)\n",
+    );
+  };
+  const noSecret = (root: string, output: string, calls: readonly string[]): void => {
+    for (const secret of [SECRET, SUDO_PASSWORD]) {
+      expect(output).not.toContain(secret);
+      expect(calls.join("\n")).not.toContain(secret);
+      expect(JSON.stringify(notifications(root))).not.toContain(secret);
+      expect(dedup(root)).not.toContain(secret);
+    }
+  };
+
+  it("exits 0 and prints nothing where the dispatcher is on the latest, telling nothing and touching nothing", async () => {
+    const root = autoSetUp({ installed: "1.2.3" });
+    const { status, output, calls } = await auto(root);
+
+    expect(output).toBe("");
+    expect(status).toBe(0);
+    expect(notifications(root)).toEqual([]);
+    expect(touches(calls)).toEqual([]);
+    expect(calls.filter((call) => /^(curl|ssh|scp|sudo) /.test(call))).toEqual([]);
+  });
+
+  it("holds an upgrade a Per box: action asks for, changing nothing and warning once, listing the version and the action", async () => {
+    const root = autoSetUp();
+    actionRequired(root);
+    const first = await auto(root);
+
+    expect(first.status).toBe(0);
+    expect(touches(first.calls)).toEqual([]);
+    expect(first.calls.filter((call) => /^(curl|ssh|scp|sudo) /.test(call))).toEqual([]);
+    const told = notifications(root);
+    expect(told).toHaveLength(1);
+    expect(told[0]?.severity).toBe("warning");
+    expect(told[0]?.subject).toBe("agent-service: 1.2.3 is held, a release asks for an adopter action");
+    expect(told[0]?.body).toContain("--auto did not upgrade from 1.2.2 to 1.2.3, and changed nothing on either machine");
+    expect(told[0]?.body).toContain("  - Per box: Run install-box.sh again for the new proxy rule. (abc1234)");
+    expect(dedup(root)).toBe("held 1.2.3\n");
+
+    const second = await auto(root);
+    expect(second.status).toBe(0);
+    expect(notifications(root)).toHaveLength(1);
+    expect(touches(second.calls.slice(first.calls.length))).toEqual([]);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.2", "1.2.2"]);
+  });
+
+  it("skips, changing nothing and waiting for nothing, where the worker holds a job", async () => {
+    const root = autoSetUp({ held: [heldJobs(["implement", "owner/app", 7])] });
+    const { status, output, calls } = await auto(root);
+
+    expect(status).toBe(0);
+    expect(output).toContain("The worker holds 1 job(s), so --auto changes nothing now; the next tick tries again:\n  implement on owner/app#7");
+    expect(calls.filter((call) => call.startsWith("sleep"))).toEqual([]);
+    expect(touches(calls)).toEqual([]);
+    expect(calls.filter((call) => /^(curl|ssh|scp|sudo) /.test(call))).toEqual([]);
+    expect(notifications(root)).toEqual([]);
+  });
+
+  it("waits for nothing where the worker takes a job while the version is installed, putting the version before back on both and restarting neither (#872)", async () => {
+    const root = autoSetUp({ held: [heldJobs(), heldJobs(["review", "owner/app", 9])] });
+    const { status, output, calls } = await auto(root);
+
+    expect(status).toBe(0);
+    expect(output).toContain("The worker holds 1 job(s), so --auto does not wait for them:\n  review on owner/app#9");
+    expect(output).toContain("1.2.2 is installed again on both machines, and neither service was restarted; the next tick tries 1.2.3 again.");
+    expect(calls.filter((call) => call.startsWith("sleep"))).toEqual([]);
+    expect(calls.filter((call) => /^(systemctl|docker) restart/.test(call))).toEqual([]);
+    expect([installed(root, "appdata/pkg"), installed(root, "opt")]).toEqual(["1.2.2", "1.2.2"]);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.2", "1.2.2"]);
+    expect(notifications(root)).toEqual([]);
+    // Nothing is remembered against 1.2.3, so the next tick tries it again.
+    expect(dedup(root)).toBe("");
+  });
+
+  it("refuses with an alert where the worker cannot be asked once the version is installed, putting the version before back and waiting for nothing (#872)", async () => {
+    const root = autoSetUp({ held: [heldJobs(), "unreachable"] });
+    const { status, output, calls } = await auto(root);
+
+    expect(status).toBe(2);
+    expect(output).toContain("Nothing was changed on either machine.");
+    expect(calls.filter((call) => call.startsWith("sleep"))).toEqual([]);
+    expect(calls.filter((call) => /^(systemctl|docker) restart/.test(call))).toEqual([]);
+    expect([installed(root, "appdata/pkg"), installed(root, "opt")]).toEqual(["1.2.2", "1.2.2"]);
+    const told = notifications(root);
+    expect(told.map((note) => note.severity)).toEqual(["alert"]);
+    expect(told[0]?.body).toContain("could not tell which jobs the worker holds once 1.2.3 was installed: the worker could not be reached");
+    expect(dedup(root)).not.toContain("failed 1.2.3");
+  });
+
+  it("alerts where the version before cannot be installed again after the worker takes a job (#872)", async () => {
+    const root = autoSetUp({ held: [heldJobs(), heldJobs(["review", "owner/app", 9])] });
+    for (const file of fs.readdirSync(path.join(root, "release")).filter((name) => name.includes("1.2.2"))) fs.rmSync(path.join(root, "release", file));
+    const { status, calls } = await auto(root);
+
+    expect(status).toBe(1);
+    expect(calls.filter((call) => /^(systemctl|docker) restart/.test(call))).toEqual([]);
+    const told = notifications(root);
+    expect(told.map((note) => [note.severity, note.subject])).toEqual([["alert", "agent-service: --auto installed 1.2.3, and could not install 1.2.2 again"]]);
+    expect(told[0]?.body).toContain("the worker took 1 job(s) while 1.2.3 was being installed");
+  });
+
+  it("rolls back an install that fails before a restart by installing the version before again, waiting for nothing and restarting neither (#872)", async () => {
+    const root = autoSetUp({ held: [heldJobs(), heldJobs(["review", "owner/app", 9])] });
+    const { status, output, calls } = await auto(root, { FAKE_UNRAID_INSTALL_FAIL_ON: TARBALL });
+
+    expect(status).toBe(1);
+    expect(output).not.toContain("== --auto: rolling both machines back");
+    expect(calls.filter((call) => call.startsWith("sleep"))).toEqual([]);
+    expect(calls.filter((call) => /^(systemctl|docker) restart/.test(call))).toEqual([]);
+    expect([installed(root, "appdata/pkg"), installed(root, "opt")]).toEqual(["1.2.2", "1.2.2"]);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.2", "1.2.2"]);
+    const told = notifications(root);
+    expect(told.map((note) => [note.severity, note.subject])).toEqual([["alert", "agent-service: the upgrade to 1.2.3 failed and was rolled back to 1.2.2"]]);
+    expect(told[0]?.body).toContain("the install on Unraid stopped, before either service was restarted.");
+    expect(told[0]?.body).toContain("Rolled back before either service was restarted");
+    expect(dedup(root)).toBe("failed 1.2.3\n");
+  });
+
+  it("puts what check-update said on stderr into its alert where it cannot tell the latest release (#872)", async () => {
+    const root = autoSetUp();
+    const { status } = await auto(root, { FAKE_CHECK_UPDATE_STATUS: "1" });
+
+    expect(status).toBe(2);
+    const told = notifications(root);
+    expect(told.map((note) => note.severity)).toEqual(["alert"]);
+    expect(told[0]?.body).toContain("Could not tell the latest release, check-update said: agent-workflows 1.2.3: check-update");
+  });
+
+  it("alerts each release whose deploy bundle it refuses, not only the first (#872)", async () => {
+    const root = autoSetUp();
+    attachBundle(root, () => {}, "0".repeat(64));
+    const first = await auto(root);
+
+    expect(first.status).toBe(2);
+    expect(dedup(root)).toBe("refused bundle-1.2.3\n");
+    // 1.2.4 is refused the same way while the host is still on 1.2.2.
+    checkUpdate(root, "1.2.2", "1.2.4", "clean-update");
+    const later = "agent-service-1.2.4.tgz";
+    fs.writeFileSync(path.join(root, "release", later), "not a bundle\n");
+    fs.writeFileSync(path.join(root, "release", `${later}.sha256`), `${"0".repeat(64)}  ${later}\n`);
+    const second = await auto(root);
+
+    expect(second.status).toBe(2);
+    const told = notifications(root);
+    expect(told.map((note) => note.severity)).toEqual(["alert", "alert"]);
+    expect(told[0]?.body).toContain("to 1.2.3's from agent-service-1.2.3.tgz");
+    expect(told[1]?.body).toContain("to 1.2.4's from agent-service-1.2.4.tgz");
+    expect(dedup(root)).toBe("refused bundle-1.2.4\n");
+  });
+
+  it("refuses with an alert, asking for no password, on a box without agent-box-ctl", async () => {
+    const root = autoSetUp({ boxCtl: false });
+    const { status, output, calls } = await auto(root);
+
+    expect(status).toBe(2);
+    expect(output).not.toContain("sudo password");
+    expect(calls.filter((call) => call.startsWith("scp ") || call.startsWith("sudo -S"))).toEqual([]);
+    expect(touches(calls)).toEqual([]);
+    // ssh is run in batch mode, so it asks for no password either.
+    expect(calls.filter((call) => call.startsWith("ssh ")).every((call) => call.includes("BatchMode=yes"))).toBe(true);
+    const told = notifications(root);
+    expect(told.map((note) => note.severity)).toEqual(["alert"]);
+    expect(told[0]?.body).toContain("cannot run /usr/local/sbin/agent-box-ctl with no password, and --auto asks for none");
+    expect(told[0]?.body).toContain("upgrade --sync-box 1.2.3 once, from a terminal");
+  });
+
+  it("upgrades both, runs the fleet check and tells normal where it passes", async () => {
+    const root = autoSetUp();
+    const { status, output, calls } = await auto(root);
+
+    expect(output).toContain("Both machines run 1.2.3 and share the secret.");
+    expect(status).toBe(0);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.3", "1.2.3"]);
+    expect(calls.filter((call) => call.endsWith(" fleet-check"))).toHaveLength(1);
+    expect(notifications(root)).toEqual([
+      { severity: "normal", subject: "agent-service: upgraded to 1.2.3", body: "Both machines run 1.2.3, upgraded from 1.2.2, and share the secret. The fleet check passed." },
+    ]);
+    expect(dedup(root)).toBe("upgraded 1.2.3\n");
+    noSecret(root, output, calls);
+  });
+
+  it("keeps the upgrade and warns, ending non-zero, where the fleet check finds a problem", async () => {
+    const root = autoSetUp();
+    const { status, calls } = await auto(root, { FAKE_FLEET_STATUS: "1" });
+
+    expect(status).toBe(1);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.3", "1.2.3"]);
+    expect(calls.filter((call) => call.includes("install 1.2.2"))).toEqual([]);
+    const told = notifications(root);
+    expect(told.map((note) => [note.severity, note.subject])).toEqual([["warning", "agent-service: upgraded to 1.2.3, but the fleet check found problems"]]);
+    expect(told[0]?.body).toContain("The upgrade is kept, but the fleet check ended with 1");
+  });
+
+  it("rolls both back to the version before and alerts where the fingerprints differ after the restart, and does not try the version again", async () => {
+    const root = autoSetUp();
+    const { status, output, calls } = await auto(root, { FAKE_BROKEN_VERSION: "1.2.3" });
+
+    expect(status).toBe(1);
+    expect(output).toContain("FAILED: the shared secret's fingerprints differ");
+    expect(output).toContain("== --auto: rolling both machines back to 1.2.2");
+    expect([installed(root, "appdata/pkg"), installed(root, "opt")]).toEqual(["1.2.2", "1.2.2"]);
+    expect([running(root, "dispatcher"), running(root, "worker")]).toEqual(["1.2.2", "1.2.2"]);
+    expect(calls).toContain("sudo -n /usr/local/sbin/agent-box-ctl install 1.2.2");
+    // The way back restarts at once: a worker that fails its checks may not answer its held door.
+    expect(calls.filter((call) => call.startsWith("docker exec -i"))).toHaveLength(2);
+    const told = notifications(root);
+    expect(told.map((note) => [note.severity, note.subject])).toEqual([["alert", "agent-service: the upgrade to 1.2.3 failed and was rolled back to 1.2.2"]]);
+    expect(told[0]?.body).toContain("the shared secret's fingerprints differ (ffffffffffffffff on Unraid, 0123456789abcdef on the box)");
+    expect(told[0]?.body).toContain("Rolled back: both machines run 1.2.2 again and share the secret.");
+    expect(calls.filter((call) => call.endsWith(" fleet-check"))).toEqual([]);
+    noSecret(root, output, calls);
+
+    const again = await auto(root, { FAKE_BROKEN_VERSION: "1.2.3" });
+    expect(again.status).toBe(0);
+    expect(again.output).toContain("--auto rolled back from 1.2.3 before, so it does not try it again");
+    // The calls file is the scratch's, so the second run's are the ones after the first's.
+    expect(touches(again.calls.slice(calls.length))).toEqual([]);
+    expect(notifications(root)).toHaveLength(1);
+  });
+
+  it("alerts that the rollback failed too where the version before cannot be installed", async () => {
+    const root = autoSetUp();
+    for (const file of fs.readdirSync(path.join(root, "release")).filter((name) => name.includes("1.2.2"))) fs.rmSync(path.join(root, "release", file));
+    const { status } = await auto(root, { FAKE_BROKEN_VERSION: "1.2.3" });
+
+    expect(status).toBe(1);
+    const told = notifications(root);
+    expect(told.map((note) => [note.severity, note.subject])).toEqual([["alert", "agent-service: the upgrade to 1.2.3 failed, and so did the rollback to 1.2.2"]]);
+    expect(told[0]?.body).toContain("The rollback to 1.2.2 failed too (it ended with 2)");
+  });
+
+  it("tells Unraid's notify script where NOTIFY_CMD is not set, its description on one line", async () => {
+    const root = autoSetUp({ notifyCmd: false, conf: "PACKAGE_SOURCE=owner/repo\nUNRAID_NOTIFY=$FAKE/bin/unraid-notify" });
+    fs.writeFileSync(path.join(root, "bin", "unraid-notify"), `#!/usr/bin/env bash\necho "unraid-notify $*" >>"$FAKE/state/calls"\n`, { mode: 0o755 });
+    actionRequired(root);
+    const { status, calls } = await auto(root);
+
+    expect(status).toBe(0);
+    const told = calls.filter((call) => call.startsWith("unraid-notify "));
+    expect(told).toHaveLength(1);
+    expect(told[0]).toMatch(/^unraid-notify -e agent-service -s agent-service: 1\.2\.3 is held, a release asks for an adopter action -d --auto did not upgrade .* - Per box: Run install-box\.sh again for the new proxy rule\. \(abc1234\) -i warning$/);
+  });
+
+  it("prints the notification where neither NOTIFY_CMD nor Unraid's notify script is there", async () => {
+    const root = autoSetUp({ notifyCmd: false, conf: "PACKAGE_SOURCE=owner/repo\nUNRAID_NOTIFY=$FAKE/bin/no-such-notify" });
+    actionRequired(root);
+    const { status, output } = await auto(root);
+
+    expect(status).toBe(0);
+    expect(output).toContain("[warning] agent-service: 1.2.3 is held, a release asks for an adopter action\n--auto did not upgrade");
+    expect(dedup(root)).toBe("held 1.2.3\n");
+  });
+
+  it.each([[["--now"]], [["--sync-box"]], [["1.2.3"]]])("refuses --auto with %j, changing nothing", async (args) => {
+    const root = autoSetUp();
+    const { status, output, calls } = await auto(root, {}, args);
+
+    expect(status).toBe(2);
+    expect(output).toContain("--auto [--no-fleet-check]");
+    expect(touches(calls)).toEqual([]);
+    expect(notifications(root)).toEqual([]);
   });
 });
