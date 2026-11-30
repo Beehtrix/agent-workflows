@@ -915,6 +915,8 @@ describe("the CLI starts the dispatcher", () => {
         REDELIVERY_INTERVAL_MINUTES: "5",
         REDELIVERY_WINDOW_MINUTES: "30",
         STATE_FILE: "",
+        STATUS_HOST: "127.0.0.1",
+        STATUS_PORT: "",
         // #824: the fleet defaults, and the names it refuses as one, each read.
         ...Object.fromEntries([...FLEET_DEFAULTS, ...Object.keys(REPOSITORY_ONLY)].map((name) => [name, ""])),
         AGENT_MODEL: "a-fleet-model",
@@ -1597,6 +1599,26 @@ describe("the build ships every prompt beside its runner", () => {
       expect(fs.readFileSync(path.join(out, "engine", "relay.mjs"), "utf8")).toBe(
         fs.readFileSync(path.join(PACKAGE_DIR, "engine", "relay.mjs"), "utf8"),
       );
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  /**
+   * The status door serves the Priority Board from `ui/` beside its own
+   * module (#884), and its HTML, CSS and JavaScript are files `tsc` leaves
+   * behind: a published dispatcher would answer `GET /` with a 500. The
+   * view-model's type contract, `view.d.ts`, is for the tests and stays out.
+   */
+  it("ships the status door's board beside the module that serves it", () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "agent-assets-"));
+    try {
+      copyAssets(PACKAGE_DIR, out);
+
+      for (const file of ["index.html", "board.css", "board.js", "view.js"]) {
+        expect(fs.readFileSync(path.join(out, "service", "ui", file), "utf8")).toBe(fs.readFileSync(path.join(PACKAGE_DIR, "service", "ui", file), "utf8"));
+      }
+      expect(fs.readdirSync(path.join(out, "service", "ui")).sort()).toEqual(["board.css", "board.js", "index.html", "view.js"]);
     } finally {
       fs.rmSync(out, { recursive: true, force: true });
     }

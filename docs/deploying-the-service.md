@@ -326,7 +326,7 @@ so does an App whose own record cannot be read, since that is where the App's ow
 | `WEBHOOK_HOST` | optional | `127.0.0.1` | the address the webhook door listens on |
 | `WEBHOOK_PORT` | optional | `8790` | the webhook door's port; GitHub's deliveries arrive at `POST /github` |
 | `TOKEN_HOST` | optional | `127.0.0.1` | the address the token door listens on: one the worker reaches |
-| `TOKEN_PORT` | optional | `8791` | the token door's port; the worker asks at `POST /token`, and announces its start at `POST /started` |
+| `TOKEN_PORT` | optional | `8791` | the token door's port; the worker asks at `POST /token`, announces its start at `POST /started`, and tells each job's end at `POST /ended`, which the dispatcher keeps the last 50 of, in memory only, for the status door |
 | `JOB_DEADLINE_MARGIN_MINUTES` | optional | `60` | added to a job's own time limit for its deadline, review's (its CI wait and `AGENT_REVIEW_TIMEOUT_MINUTES`) or fix's, update-branch's and implement's (`AGENT_TIMEOUT_MINUTES`), or implement-prd's (35 minutes and `AGENT_TIMEOUT_MINUTES`), or follow-ups' (10 minutes), or merge's (20 minutes), covering the phases around the runner's and the time a job waits in the worker's queue: in its lane, behind an earlier job for its item, and, for an update-branch whose merge conflicted, for the agent lane, a hold on the plan's usage limit included (*The worker*, below) |
 | `EXTRA_OWNERS` | optional | `""` | accounts, comma-separated, whose installations the dispatcher serves besides the App owner's; empty is none. An installation on any other account is refused |
 | `SCAN_DISPATCH_LIMIT` | optional | `2` | how many times a scan's job for an item's label that stays on across scans may start (ask for its first token) before the scan leaves the item for a person, and comments once to say so (*The scan's limit*, below), never applied to `agent:merge`. At least `1`: `0` is refused at start, since it would not turn the scan off |
@@ -335,6 +335,8 @@ so does an App whose own record cannot be read, since that is where the App's ow
 | `REDELIVERY_INTERVAL_MINUTES` | optional | `5` | how many minutes apart the dispatcher lists the App's recent webhook deliveries and asks GitHub to send again each that failed (*What it does not keep*, below); it also does so at start. One list call each time, and a line only when it asks for a redelivery or the list cannot be read. At most `1440`, a day: more is refused at start, naming the setting. `0` turns the poll off |
 | `REDELIVERY_WINDOW_MINUTES` | optional | `30` | how many minutes back a failed delivery is redelivered; one older is left lost, so an event long past is never sent again. A positive whole number: `0` is refused at start |
 | `STATE_FILE` | optional | `""` | the path of the file the dispatcher keeps its dispatched jobs and the scan's counts in, so a restart keeps them (*What it does not keep*, below). Empty is none: both are held in memory only. A full disk, read-only mount or no permission at start warns once and runs from memory until a write succeeds (*What it does not keep*, below); any other error is refused at start, naming the setting. One dispatcher per file |
+| `STATUS_HOST` | optional | `127.0.0.1` | the address the status door listens on (*The status door*, below), and a name its `Host` check accepts beside loopback's and a `*.ts.net` one |
+| `STATUS_PORT` | optional | `""` | the status door's port: read-only, the Priority Board at `GET /`, `GET /health`, `GET /api/status` and `GET /api/events` (*The status door*, below). Empty is none: no third door opens. A whole number at most `65535`; anything else is refused at start, naming the setting |
 | `AGENT_MODEL` | optional | `""` | a fleet default: the value a job's `AGENT_MODEL` takes where the repository has no such variable ([*Fleet defaults*](#fleet-defaults), below). Empty is none |
 | `AGENT_MODEL_REVIEW` | optional | `""` | a fleet default: the value a job's `AGENT_MODEL_REVIEW` takes where the repository has no such variable ([*Fleet defaults*](#fleet-defaults), below). Empty is none |
 | `AGENT_MODEL_FIX` | optional | `""` | a fleet default: the value a job's `AGENT_MODEL_FIX` takes where the repository has no such variable ([*Fleet defaults*](#fleet-defaults), below). Empty is none |
@@ -611,6 +613,42 @@ own included: deleting a label takes it off everything carrying it, so that stay
 naming the repository and the label, and the pass goes on and dispatches that repository's labelled
 items as it would have; the next pass tries again. Nothing is posted to an issue or a pull request
 about it.
+
+### The status door
+
+With `STATUS_PORT` set, the dispatcher opens a third door (#883,
+[ADR 0014](./adr/0014-service-status-door-and-web-ui.md)) on `STATUS_HOST:STATUS_PORT`, apart from
+the webhook door and the token door, neither of which answers any of its routes. It is read-only and
+reads no GitHub:
+
+- `GET /` is the **Priority Board** (#884): a page of static HTML, CSS and JavaScript, served from
+  `service/ui/` beside the door with nothing fetched from anywhere else, which listens on
+  `GET /api/events` and draws each item in the first of four sections it belongs in: **Needs you**
+  (at `SCAN_DISPATCH_LIMIT`), **Working now**, **Up next** and **Recently finished**. An item is an
+  issue and the pull request a loop opened for it, read off the branch, or a pull request on any
+  other branch on its own; a click on its card lists its jobs, newest first, each with its phases
+  in the order they ran, except its `skipped` jobs, which stay hidden until its "Show N skipped"
+  box is ticked.
+- `GET /health` answers `200` `"ok"`.
+- `GET /api/status` answers the status snapshot as JSON: the dispatcher's release, instance and
+  start; the worker's reachability, release, start, lanes and usage-limit hold, read off its held
+  door with a question naming no instance, so it drops nothing queued; its running and queued
+  jobs; the items at `SCAN_DISPATCH_LIMIT`; and the last 50 jobs that ended. A worker that cannot be
+  reached is `worker.reachable: false`, with why, and no running or queued job, rather than the jobs
+  the dispatcher remembers posting.
+- `GET /api/events` is the same snapshot as Server-Sent Events: a `status` event at once, another
+  at each dispatch, a job's end, the worker's start and each change a scan makes, and one every 3
+  seconds from one poll of the worker shared by every open stream, which runs only while one is
+  open. A `: keepalive` comment every 20 seconds keeps a quiet stream open through a proxy. At most
+  20 streams are open at once; one more is answered `503`.
+
+Any method but `GET` and `HEAD` is answered `405`. A `Host` header that is not loopback's
+(`127.0.0.1`, `localhost`, `[::1]`), a `*.ts.net` name or `STATUS_HOST` is answered `403`, so a
+page elsewhere whose name was pointed at the door reads nothing; so is an `/api/` request a browser
+marks `Sec-Fetch-Site: cross-site`. No answer carries `Access-Control-Allow-Origin`; each carries a
+strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff` and `Referrer-Policy:
+no-referrer`, and each `/api/` answer `Cache-Control: no-store`. The door has no login: publish it
+privately (Tailscale Serve, say), never on the webhook door's public address.
 
 ## The worker
 
@@ -901,7 +939,9 @@ summaries, so it prints no log text and no token, and nothing outside `WORK_DIR/
 
 What the loop is running now is `agent-service.sh status` (`deploy/host/unraid/status.sh`), run on
 Unraid as root, beside the check: `bash /boot/config/agent-service/agent-service.sh status` prints the dispatcher container's
-state, whether the worker answers and the jobs it holds in the order they arrived, and the jobs and
+state, whether the worker answers and the jobs it holds in the order they arrived, each with its
+state (queued, running in a lane, or waiting for the agent lane) and the phase it is in, and the
+plan's usage limit where it holds the agent lane, and the jobs and
 the items at `SCAN_DISPATCH_LIMIT` that the dispatcher's state file records. `agent-service.sh status 50` lists
 50 of each rather than 20. The worker is asked at its held door from inside the dispatcher's
 container, as `upgrade.sh` asks it: the question names no dispatcher instance, so the worker drops
@@ -1077,7 +1117,7 @@ Read from the environment. A missing required one stops the worker at start, nam
 | Setting | Kind | Default | Meaning |
 |---|---|---|---|
 | `WORKER_SECRET` | required | | the secret the dispatcher and the worker share, the dispatcher's own `WORKER_SECRET` |
-| `DISPATCHER_TOKEN_URL` | required | | the dispatcher's token door, ending `/token`; the worker announces its start at `/started` beside it, once its own door listens |
+| `DISPATCHER_TOKEN_URL` | required | | the dispatcher's token door, ending `/token`; the worker announces its start at `/started` beside it, once its own door listens, and each job's end at `/ended`, best effort: a dispatcher it cannot tell forgets the job at its next scan |
 | `CLAUDE_CODE_VERSION` | required | | the version of `@anthropic-ai/claude-code` the worker installs at start, so "latest" is never chosen by accident |
 | `CLAUDE_CODE_OAUTH_TOKEN` | required | | the agent's model token, handed to the runner alone |
 | `WORK_DIR` | required | | where the agent's CLI is installed and each run's directory is kept |
@@ -1343,6 +1383,7 @@ WEBHOOK_PORT=8790
 TOKEN_HOST=192.168.250.1
 TOKEN_PORT=8791
 STATE_FILE=/state/dispatcher.json
+STATUS_PORT=8792
 ```
 
 It runs as a container with host networking, since libvirt's NAT network admits new connections
@@ -1356,6 +1397,8 @@ scan's counts across a restart (*What it does not keep*, above):
 ```bash
 docker run -d --name agent-dispatcher --restart unless-stopped --network host \
   --user 99:100 -w /tmp -e HOME=/tmp \
+  --health-cmd 'wget -q -T 5 -O /dev/null http://127.0.0.1:8790/health || exit 1' \
+  --health-interval 30s --health-timeout 10s --health-retries 3 \
   --env-file /mnt/user/appdata/agent-dispatcher/service.env \
   -v /mnt/user/appdata/agent-dispatcher:/app:ro \
   -v /mnt/user/appdata/agent-dispatcher/state:/state node:24-alpine \
@@ -1363,7 +1406,9 @@ docker run -d --name agent-dispatcher --restart unless-stopped --network host \
 ```
 
 `install-unraid.sh` makes `state/`, sets `STATE_FILE` in `service.env` and creates the container
-with the mount, replacing one created before it without.
+with the mount, replacing one created before it without. The health check asks the webhook door's
+`/health` with the image's `wget`, so Unraid's Docker tab shows the container healthy or not
+rather than only running.
 
 Docker reads `--env-file` when it creates a container, not when it restarts one, so a change to
 `service.env` means a new container. An upgrade is an install at the new version into `pkg/` and a
@@ -1371,7 +1416,8 @@ Docker reads `--env-file` when it creates a container, not when it restarts one,
 container made as the install makes it: both use the one drift check and create step in
 `dispatcher-container.sh` (#691). So an upgrade gives a container made before the state file its
 `/state` mount by itself, adding the install's `STATE_FILE` line to a `service.env` without one
-and making `state/`; it changes no other line and asks for nothing. The worker is moved to the same version alongside, since a worker refuses jobs
+and making `state/`, and a container made before the health check gets one the same way; it
+changes no other line but the status door's, below, and asks for nothing. The worker is moved to the same version alongside, since a worker refuses jobs
 from a dispatcher of another release (*Upgrading both*, below). **Tailscale Funnel** publishes the webhook door, on port 10000 (the server's `serve` already
 holds 8443):
 
@@ -1382,6 +1428,24 @@ tailscale funnel --bg --https=10000 http://127.0.0.1:8790
 The App's webhook URL is then the server's Funnel name, `https://<node>.<tailnet>.ts.net:10000/github`.
 Leave *Settings → Tailscale → Allow Tailscale Funnel* at **Yes**, or the plugin's watcher removes
 the Funnel.
+
+**The status door** ([*The status door*](#the-status-door), above) is on here, though the package
+leaves `STATUS_PORT` empty: `install-unraid.sh` writes `STATUS_PORT=8792` into `service.env`, an
+upgrade adds that line to a `service.env` without one, or replaces one naming another port, and
+recreates the container for it, and both publish the door to the tailnet alone with **Tailscale
+Serve**, never the Funnel, where it is not already so:
+
+```bash
+tailscale serve --bg --https=8792 http://127.0.0.1:8792
+```
+
+The Priority Board is then at `https://<node>.<tailnet>.ts.net:8792`, from a laptop or phone on the
+tailnet; the door has no login, so the Funnel stays the webhook door's alone, and a `SERVE_PORT`
+equal to `FUNNEL_PORT` is refused. `agent-service.sh check` asks the door's
+`http://127.0.0.1:8792/health` for `200` and reads `tailscale serve status` for `:8792` proxied to
+it and not on the Funnel, failing on either. `STATUS_PORT` and `SERVE_PORT` in `agent-service.conf`
+move it; `STATUS_PORT=""` there turns it off, so the install writes no line, neither script runs
+`tailscale serve`, and the check skips the door.
 
 **Upgrading both** is one command, run as root on Unraid, and needs no token:
 

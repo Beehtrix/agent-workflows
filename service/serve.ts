@@ -9,13 +9,15 @@ import { appGaps, createDispatcher, parseOwners, type AppRecord, type DoorReques
 import { liveAppGitHub } from "./github-app.js";
 import type { Job } from "./job.js";
 import { FLEET_DEFAULTS, REPOSITORY_ONLY, type DISPATCHER, type WORKER } from "./settings.js";
-import { admit, heldDoor, jobDoor, lanes, runJob, SUMMARY_FILE } from "./worker.js";
-import { announceStart, installCli, liveGit, liveLauncher, liveSandbox, liveTokens, routeThroughProxy } from "./worker-live.js";
+import { statusDoor } from "./status-door.js";
+import { admit, endedNotice, heldDoor, jobDoor, lanes, outcomeOf, runJob, SUMMARY_FILE, type Progress } from "./worker.js";
+import { announceEnded, announceStart, installCli, liveGit, liveLauncher, liveSandbox, liveTokens, routeThroughProxy } from "./worker-live.js";
 
 /**
- * The service's two processes behind HTTP. The dispatcher's two doors, each
- * on its own address, over the live GitHub and the worker's address; and the
- * worker's job door, over the live edges in `worker-live.ts`. Each resolves
+ * The service's two processes behind HTTP. The dispatcher's two doors, and
+ * its read-only status door where `STATUS_PORT` names one, each on its own
+ * address, over the live GitHub and the worker's address; and the worker's
+ * job door, over the live edges in `worker-live.ts`. Each resolves
  * once it listens; the process then lives as long as its doors do.
  */
 
@@ -36,6 +38,22 @@ const proxyUrl = (name: string, value: string): string => {
 const wholeNumber = (name: string, value: string): number => {
   if (!/^[0-9]+$/.test(value)) throw new Error(`\`${name}\` is \`${value}\`, which is not a whole number.`);
   return Number(value);
+};
+
+/**
+ * How long the worker's held door is given to answer (#887): a read past it
+ * throws, so the status snapshot says the worker is unreachable, and a scan
+ * fails, rather than either waiting out undici's five-minute header timeout on
+ * a worker that took the connection and never answered.
+ */
+export const HELD_TIMEOUT_MS = 5000;
+
+/** A port from a setting, empty for none, or a throw naming it (#883). */
+const optionalPort = (name: string, value: string): number | undefined => {
+  if (value === "") return undefined;
+  const port = wholeNumber(name, value);
+  if (port > 65535) throw new Error(`\`${name}\` is \`${value}\`, which is not a port: it must be at most 65535, or empty for none.`);
+  return port;
 };
 
 const read = (request: IncomingMessage): Promise<Buffer | undefined> =>
@@ -89,6 +107,7 @@ export const serveDispatcher = async (
   const log = (line: string): void => stdout(`${new Date().toISOString()} ${line}\n`);
   const webhookPort = wholeNumber("WEBHOOK_PORT", settings.WEBHOOK_PORT);
   const tokenPort = wholeNumber("TOKEN_PORT", settings.TOKEN_PORT);
+  const statusPort = optionalPort("STATUS_PORT", settings.STATUS_PORT);
   const margin = wholeNumber("JOB_DEADLINE_MARGIN_MINUTES", settings.JOB_DEADLINE_MARGIN_MINUTES);
   const scanLimit = wholeNumber("SCAN_DISPATCH_LIMIT", settings.SCAN_DISPATCH_LIMIT);
   if (scanLimit === 0) {
@@ -157,8 +176,15 @@ export const serveDispatcher = async (
     postJob: async (body, headers) => (await fetch(settings.WORKER_URL, { method: "POST", headers, body })).status,
     // The worker's held door, beside its job door: `/held` where `WORKER_URL` ends `/jobs`.
     askHeld: async (body, headers) => {
-      const response = await fetch(new URL("held", settings.WORKER_URL), { method: "POST", headers, body });
-      return { status: response.status, body: await response.text() };
+      // Bounded, the body's read with it: an answer that never comes is a throw, not a hang (#887).
+      const signal = AbortSignal.timeout(HELD_TIMEOUT_MS);
+      try {
+        const response = await fetch(new URL("held", settings.WORKER_URL), { method: "POST", headers, body, signal });
+        return { status: response.status, body: await response.text() };
+      } catch (error) {
+        if (signal.aborted) throw new Error(`its held door did not answer within ${HELD_TIMEOUT_MS / 1000} s`);
+        throw error;
+      }
     },
     log,
     webhookSecret: settings.GITHUB_WEBHOOK_SECRET,
@@ -197,15 +223,24 @@ export const serveDispatcher = async (
         log(`the worker's start: ${response.status}${response.status === 202 ? ", scanning" : ` ${response.body}`}`);
         return response;
       },
+      // A job's end (#882), beside its start: kept for the status door, and the job forgotten.
+      "/ended": async (request) => {
+        const response = dispatcher.ended(request);
+        if (response.status !== 202) log(`an ended notice: ${response.status} ${response.body}`);
+        return response;
+      },
     },
     log,
   );
 
   await listen(webhook, settings.WEBHOOK_HOST, webhookPort);
   await listen(tokens, settings.TOKEN_HOST, tokenPort);
+  // The status door (#883), a third listener only where STATUS_PORT names its port.
+  if (statusPort !== undefined) await listen(statusDoor({ source: dispatcher, host: settings.STATUS_HOST, log }), settings.STATUS_HOST, statusPort);
   log(
     `dispatcher ${VERSION} listening: webhooks at http://${settings.WEBHOOK_HOST}:${webhookPort}/github, ` +
-      `tokens at http://${settings.TOKEN_HOST}:${tokenPort}/token; jobs to ${settings.WORKER_URL}; ` +
+      `tokens at http://${settings.TOKEN_HOST}:${tokenPort}/token; ` +
+      `${statusPort === undefined ? "no status door, STATUS_PORT is empty" : `status at http://${settings.STATUS_HOST}:${statusPort}/api/status`}; jobs to ${settings.WORKER_URL}; ` +
       `serving installations on ${owners.join(", ")}; instance ${dispatcher.instance}`,
   );
   // The names only: a fleet default's value is not logged (#824).
@@ -276,7 +311,8 @@ export const serveWorker = async (settings: InputValues<typeof WORKER>, stdout: 
     AGENT_SANDBOX_PROXY: settings.AGENT_SANDBOX_PROXY,
   };
 
-  const work = async (job: Job, agentLane: () => Promise<void>): Promise<void> => {
+  const startedAt = new Date();
+  const work = async (job: Job, agentLane: () => Promise<void>, progress: Progress): Promise<void> => {
     const runDir = path.join(settings.WORK_DIR, "runs", `${new Date().toISOString().replace(/[:.]/g, "-")}-${job.id}`);
     fs.mkdirSync(runDir, { recursive: true });
     log(`job ${job.id}: ${job.workflow} on ${job.repo}#${"issue" in job ? job.issue : "headSha" in job ? `${job.pr} at ${job.headSha}` : job.pr}, in ${runDir}`);
@@ -299,8 +335,14 @@ export const serveWorker = async (settings: InputValues<typeof WORKER>, stdout: 
         queue.limit(until);
         log(`job ${job.id}: the plan's usage limit stopped its agent; no agent job starts until ${queue.heldUntil()?.toISOString() ?? until.toISOString()}`);
       },
+      // What the held door reports of it as it runs (#882).
+      onPhase: progress.phase,
+      onPhaseEnded: progress.ended,
     });
     log(`job ${job.id}: ended. ${phases.map(({ name, outcome }) => `${name}: ${outcome}`).join("; ")}. Its summary: ${path.join(runDir, SUMMARY_FILE)}`);
+    // Best effort, and not waited on: the next job need not wait for the dispatcher's answer.
+    const notice = endedNotice(job, { startedAt: progress.startedAt, endedAt: new Date(), outcome: outcomeOf(job, phases, runDir), phases });
+    void announceEnded(settings.DISPATCHER_TOKEN_URL, settings.WORKER_SECRET, notice).then((said) => log(`job ${job.id}: ${notice.outcome}, told: ${said}`));
   };
   const queue = lanes(work, (error) => log(`a job failed: ${error instanceof Error ? error.message : String(error)}`), {
     // At the reset the dispatcher is asked to scan, as at the worker's start,
@@ -326,6 +368,7 @@ export const serveWorker = async (settings: InputValues<typeof WORKER>, stdout: 
   const held = heldDoor({
     secret: settings.WORKER_SECRET,
     held: queue.held,
+    reply: () => ({ version: VERSION, startedAt: startedAt.toISOString(), heldUntil: queue.heldUntil()?.toISOString() ?? null, ...queue.report() }),
     drop: (dropped) => {
       const gone = queue.drop(dropped);
       // A dispatcher restarted since it queued them knows none of their ids (#597).
