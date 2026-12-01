@@ -12,6 +12,7 @@ import type { COMMANDS } from "../../shared/contract.js";
 import { BLOCKED_LABEL, FIX_LABEL } from "../../shared/record.js";
 import { ignoredNote } from "../../shared/rescue.js";
 import { fakeGit, fakeGitHub, fakeReader, fakeWriters, type FakeGitHub } from "../engine/fakes.js";
+import { REAL } from "../secret-fixtures.js";
 
 /**
  * `fix:conclude` (#469), called the way the CLI calls it: its declared
@@ -517,7 +518,7 @@ describe("fix:conclude rescues a stopped run's commits", () => {
     expect(github.branches.get(BRANCH)).toBe(HEAD);
     expect(comment()).toContain("It timed out after 30 minutes.");
     expect(comment()).toContain(" · Its commits so far are saved on `agent/rescue/fix-7`. To resume from them, add `agent:fix`.\n");
-    expect(git.calls).toEqual([`verifyBundle ${bundlePath()}`, `isAncestor ${HEAD} ${TIP}`]);
+    expect(git.calls).toEqual([`verifyBundle ${bundlePath()}`, `isAncestor ${HEAD} ${TIP}`, `newCommits ${TIP} ${HEAD}`]);
   });
 
   /** A run that resumed from a rescue and stopped again holds everything the rescue held, so its own replaces it, leased on it. */
@@ -626,6 +627,49 @@ describe("fix:conclude rescues a stopped run's commits", () => {
     expect(writes()).toEqual(STOPPED_WRITES);
     expect(comment()).not.toContain("agent/rescue/");
     expect(warnings().some((line) => line.startsWith(`::warning::${warning}`))).toBe(true);
+  });
+
+  /**
+   * #891: the protected-path and test-skip guards are the push's, never the
+   * rescue's: a rescue branch runs nothing, and a stopped run's commits are
+   * worth keeping for a human to judge.
+   */
+  it("rescues commits that change a protected path and skip a test, checking neither", async () => {
+    bundled();
+    git = fakeGit({
+      bundles: { [bundlePath()]: [{ ref: `refs/heads/${BRANCH}`, commit: TIP }] },
+      history: { [TIP]: [HEAD, TIP] },
+      changed: { [`${HEAD} ${TIP}`]: [".github/workflows/ci.yml"] },
+      commits: { [TIP]: [{ sha: TIP, message: "wip\n", added: [{ path: "tests/a.test.ts", lines: [{ line: 1, text: "it.skip(\"x\", () => {" }] }] }] },
+    });
+
+    await run(INPUTS(AGENT_FAILED()));
+
+    expect(github.branches.get(RESCUE)).toBe(TIP);
+    expect(git.calls).toEqual([`verifyBundle ${bundlePath()}`, `isAncestor ${HEAD} ${TIP}`, `newCommits ${TIP} ${HEAD}`]);
+  });
+
+  /** #890: a secret is its own reason, said in the comment, and its value is in no comment and no log. */
+  it("rescues nothing whose commits hold what reads as a secret, and says so without the value", async () => {
+    const secret = REAL[11]?.[1] ?? "";
+    bundled();
+    git = fakeGit({
+      bundles: { [bundlePath()]: [{ ref: `refs/heads/${BRANCH}`, commit: TIP }] },
+      history: { [TIP]: [HEAD, TIP] },
+      commits: {
+        [TIP]: [{ sha: TIP, message: "wip\n", added: [{ path: "id_rsa", lines: secret.split("\n").map((text, i) => ({ line: i + 1, text })) }] }],
+      },
+    });
+
+    await run(INPUTS(AGENT_FAILED()));
+
+    expect(github.branches.has(RESCUE)).toBe(false);
+    expect(writes()).toEqual(STOPPED_WRITES);
+    expect(comment()).toContain(
+      `Its commits were not saved on \`${RESCUE}\`: they hold what reads as a credential, private key (\`id_rsa\` line 1, commit ${TIP.slice(0, 7)}), so they were pushed to no branch.`,
+    );
+    expect(warnings().some((line) => line.startsWith("::warning::The agent's commits hold what reads as a credential, private key"))).toBe(true);
+    expect([...comments(), ...logged].join("\n")).not.toContain(secret.split("\n")[1]);
   });
 
   it("rescues nothing that does not build on the head the run started from", async () => {

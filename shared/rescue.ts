@@ -3,7 +3,9 @@ import { GitHubError } from "../engine/github.js";
 import type { GitHubReader } from "../engine/read.js";
 import { WriteFailed, type Writer } from "../engine/writer.js";
 import { describe, inWriteLog } from "./command-helpers.js";
+import { clean } from "./clean.js";
 import { git } from "./common.js";
+import { NOT_REPEATED, type SecretFound } from "./secrets.js";
 
 /**
  * Rescue and resume (#303): a fix, implement-prd or implement (#270) run that
@@ -148,6 +150,18 @@ export const setAsideBranch = (rescue: string, tip: string): string => `${rescue
  */
 export const unpushedButKept = (side: string): string =>
   `GitHub refused the push, and the workflow run's log says why. The earlier commits this run set aside there are kept on \`${side}\`; delete it once you are done with them.`;
+
+/**
+ * Why a stopped run's commits went unsaved where the bundle check found what
+ * reads as a secret in them (#890), as a comment says it after "were not
+ * saved on `<rescue>`:": the detectors and places `SecretFound` names, never
+ * the value, so it is told apart from a bundle that is damaged or builds on
+ * the wrong commit.
+ */
+export const unsavedForSecret = (refused: SecretFound): string =>
+  // The places name the agent's own paths, so the sentence is cleaned as
+  // every other text a comment carries from the agent is (#895).
+  clean(`they hold what reads as a credential, ${refused.found}, so they were pushed to no branch. ${NOT_REPEATED}`);
 
 /** Where the agent's job fetches a set-aside rescue to before it keeps it: a ref of its own, outside `refs/heads/`. */
 const setAsideRef = (rescue: string): string => `refs/set-aside/${rescue}`;

@@ -2,8 +2,8 @@
  * The engine's door to git, beside `github.ts`'s door to GitHub's API: the
  * write types git makes (`pushRef`, `deleteRef`); a fetch, which reads the
  * remote with a token and changes nothing there; a merge of the base branch,
- * which fetches it so and changes only the checkout; a bundle check, which is
- * a read and holds no token; and a rewrite of commit messages, which makes
+ * which fetches it so and changes only the checkout; a bundle check, and a
+ * read of the commits a branch brings, both reads that hold no token; and a rewrite of commit messages, which makes
  * new commits in the repository, moves no ref and holds no token either.
  *
  * Each runs `git` in a repository the backend is bound to, with the
@@ -178,6 +178,33 @@ export interface LoggedCommit {
   readonly trailers: Readonly<Record<string, readonly string[]>>;
 }
 
+/**
+ * The lines a commit adds to one file: where each is in the file as the
+ * commit leaves it, from 1, and what it says. A file the commit renames is
+ * here with `from`, the path it had, whether or not it adds a line: a rename
+ * adds none of the lines it moves, so what reads a line by the file it is in
+ * has to know the file was another one before.
+ */
+export interface AddedLines {
+  readonly path: string;
+  readonly from?: string;
+  readonly lines: readonly { readonly line: number; readonly text: string }[];
+}
+
+/**
+ * One commit a range brings in: its message, byte for byte, and the lines it
+ * adds, by file. A merge's are the lines in none of its parents, as git's
+ * combined diff reads them, so what a merge takes from one side is that
+ * side's, not the merge's. A file a merge holds under a name no parent
+ * held it under, which a parent held under another, is here with that
+ * name as `from`, though the combined diff names no rename.
+ */
+export interface NewCommit {
+  readonly sha: string;
+  readonly message: string;
+  readonly added: readonly AddedLines[];
+}
+
 /** What git can tell a command without a token. */
 export interface GitReader {
   /**
@@ -194,9 +221,17 @@ export interface GitReader {
   isAncestor(ancestor: string, commit: string): Promise<boolean>;
   /**
    * Every path under `under` that `to` changes from `from`, in git's order:
-   * which files a commit touches there. Both have to be in the repository.
+   * which files a commit touches there. A rename is both of its paths, so a
+   * file moved out of `under` is named as surely as one deleted there. Both
+   * have to be in the repository.
    */
   changedPaths(from: string, to: string, under: string): Promise<readonly string[]>;
+  /**
+   * The file at `path` as `commit` holds it, byte for byte as text, read from
+   * the object store with no text conversion. Both have to be in the
+   * repository.
+   */
+  fileAt(commit: string, path: string): Promise<string>;
   /**
    * The commits of `head`'s first-parent history that `base`'s lacks, newest
    * first, as `git log --first-parent` lists them, each with the values of
@@ -204,14 +239,139 @@ export interface GitReader {
    * no record string. Both have to be in the repository.
    */
   firstParentLog(base: string, head: string, keys: readonly string[]): Promise<readonly LoggedCommit[]>;
+  /**
+   * Every commit in `head`'s history and in none of `exclude`'s, oldest
+   * first, with its message and the lines it adds: what a branch brings that
+   * its remote does not hold. Read from the object store, nothing checked
+   * out, and with `--no-ext-diff --no-textconv --text`, so no diff driver or
+   * text conversion a repository's attributes or config name runs, and no
+   * file is read as binary and passed over. Every commit has to be in the
+   * repository.
+   */
+  newCommits(head: string, exclude: readonly string[]): Promise<readonly NewCommit[]>;
 }
+
+/** The escapes git writes in a quoted path, but for octal, which is a byte. */
+const ESCAPES: Readonly<Record<string, number>> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+
+/**
+ * A path as a patch header names it, unquoted where git quoted it: a path
+ * holding a `"`, a `\\`, a control character or, under the default
+ * `core.quotePath`, any byte above ASCII is written C-style in double
+ * quotes, each such byte an octal escape.
+ */
+const unquoted = (named: string): string => {
+  if (!named.startsWith('"') || !named.endsWith('"') || named.length < 2) return named;
+  const chars = Array.from(named.slice(1, -1));
+  const bytes: number[] = [];
+  for (let i = 0; i < chars.length; i++) {
+    const char = chars[i] ?? "";
+    if (char !== "\\") {
+      bytes.push(...Buffer.from(char, "utf8"));
+      continue;
+    }
+    const octal = /^[0-7]{3}/.exec(chars.slice(i + 1, i + 4).join(""));
+    if (octal !== null) {
+      bytes.push(Number.parseInt(octal[0], 8));
+      i += 3;
+      continue;
+    }
+    const next = chars[i + 1] ?? "";
+    bytes.push(...(ESCAPES[next] === undefined ? Buffer.from(next, "utf8") : [ESCAPES[next]]));
+    i += 1;
+  }
+  return Buffer.from(bytes).toString("utf8");
+};
+
+/**
+ * The lines `patch`, one commit's `git show` with no header, adds, by file.
+ * A hunk header has one `@` more than the commit has parents, and each line
+ * of the hunk a column per parent: a line with a `-` in any column is in no
+ * version of the file the commit leaves, and one with a `+` in every column
+ * is in none of the parents.
+ */
+const addedLines = (patch: string): AddedLines[] => {
+  type File = { path: string; from?: string; lines: { line: number; text: string }[] };
+  const files: File[] = [];
+  let file: File | undefined;
+  let renamedFrom: string | undefined;
+  let columns = 0;
+  let line = 0;
+  let inHunk = false;
+  for (const row of patch.split("\n")) {
+    if (row.startsWith("diff ")) {
+      file = undefined;
+      renamedFrom = undefined;
+      inHunk = false;
+      continue;
+    }
+    const hunk = /^(@{2,}) (?:-\d+(?:,\d+)? )+\+(\d+)(?:,\d+)? @{2,}/.exec(row);
+    if (hunk !== null) {
+      columns = (hunk[1] ?? "").length - 1;
+      line = Number(hunk[2]);
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) {
+      // A rename's header names both paths before any `+++`, which a rename
+      // that changes nothing in the file never prints.
+      if (row.startsWith("rename from ")) renamedFrom = unquoted(row.slice("rename from ".length));
+      else if (row.startsWith("rename to ") && renamedFrom !== undefined) {
+        file = { path: unquoted(row.slice("rename to ".length)), from: renamedFrom, lines: [] };
+        files.push(file);
+      } else if (row.startsWith("+++ ") && file === undefined) {
+        // git ends the line with a tab where the path holds a space, as GNU
+        // patch reads it; the tab is not the path's.
+        const named = unquoted(row.slice(4).replace(/\t$/, ""));
+        file = named === "/dev/null" ? undefined : { path: named.replace(/^b\//, ""), lines: [] };
+        if (file !== undefined) files.push(file);
+      }
+      continue;
+    }
+    if (row.startsWith("\\")) continue;
+    const prefix = row.slice(0, columns);
+    if (prefix.length < columns || /[^ +-]/.test(prefix)) {
+      inHunk = false;
+      continue;
+    }
+    if (prefix.includes("-")) continue;
+    if (file !== undefined && /^\++$/.test(prefix)) file.lines.push({ line, text: row.slice(columns) });
+    line += 1;
+  }
+  return files;
+};
+
+/**
+ * What `diff --name-status -z --find-renames` of a parent against a commit
+ * says the parent lacks: each path the commit holds that the parent does not,
+ * and, of those, each the parent held under another name, by that name.
+ */
+const newPathsIn = (status: string): { readonly paths: Set<string>; readonly renamedFrom: Map<string, string> } => {
+  const fields = status.split("\0");
+  const paths = new Set<string>();
+  const renamedFrom = new Map<string, string>();
+  for (let i = 0; i < fields.length; ) {
+    const kind = fields[i] ?? "";
+    if (kind === "") break;
+    if (kind.startsWith("R") || kind.startsWith("C")) {
+      const [from, to] = [fields[i + 1] ?? "", fields[i + 2] ?? ""];
+      paths.add(to);
+      if (kind.startsWith("R")) renamedFrom.set(to, from);
+      i += 3;
+    } else {
+      if (kind === "A") paths.add(fields[i + 1] ?? "");
+      i += 2;
+    }
+  }
+  return { paths, renamedFrom };
+};
 
 /** The reader over `repository`. */
 export const gitReader = (repository: GitRepository): GitReader => {
   const env = { ...repository.env, GIT_TERMINAL_PROMPT: "0" };
   const git = async (args: readonly string[]): Promise<string> => {
     try {
-      return (await run("git", args, { cwd: repository.dir, env, encoding: "utf8" })).stdout;
+      return (await run("git", args, { cwd: repository.dir, env, encoding: "utf8", maxBuffer: Number.POSITIVE_INFINITY })).stdout;
     } catch (error) {
       throw new GitError(lastLine(outputOf(error, "stderr")) || (error instanceof Error ? error.message : String(error)));
     }
@@ -228,7 +388,10 @@ export const gitReader = (repository: GitRepository): GitReader => {
       }
     },
     changedPaths: async (from, to, under) =>
-      (await git(["diff", "--name-only", "-z", from, to, "--", under])).split("\0").filter((p) => p !== ""),
+      (await git(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", from, to, "--", under]))
+        .split("\0")
+        .filter((p) => p !== ""),
+    fileAt: async (commit, path) => await git(["cat-file", "blob", `${commit}:${path}`]),
     firstParentLog: async (base, head, keys) => {
       // A unit separator between fields, a group separator between a key's
       // values and a record separator between commits: none can be in a sha,
@@ -249,6 +412,68 @@ export const gitReader = (repository: GitRepository): GitReader => {
           );
           return { sha, parents: parents.split(" ").filter((parent) => parent !== ""), trailers };
         });
+    },
+    newCommits: async (head, exclude) => {
+      const commits = (await git(["rev-list", "--reverse", "--topo-order", head, ...exclude.map((commit) => `^${commit}`), "--"]))
+        .split("\n")
+        .filter((sha) => sha !== "");
+      const read: NewCommit[] = [];
+      for (const sha of commits) {
+        const raw = await git(["cat-file", "commit", sha]);
+        const split = raw.indexOf("\n\n");
+        const patch = await git([
+          "show",
+          "--format=",
+          "--patch",
+          "--cc",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--text",
+          "--no-color",
+          "--find-renames",
+          "--src-prefix=a/",
+          "--dst-prefix=b/",
+          sha,
+          "--",
+        ]);
+        const header = split === -1 ? raw : raw.slice(0, split);
+        const parents = header
+          .split("\n")
+          .filter((row) => row.startsWith("parent "))
+          .map((row) => row.slice("parent ".length));
+        let added = addedLines(patch);
+        if (parents.length > 1) {
+          // A merge's combined diff prints no rename header, and leaves out
+          // a file the merge holds as one of its parents does under another
+          // name: a file one parent held elsewhere shows only its new path,
+          // with no hunk where the merge changed nothing in it, or is not
+          // there at all where every parent held it so. So a path no parent
+          // holds, which a parent held under another name, is the merge's
+          // rename, as each parent's own diff with renames names it. A path
+          // some parent holds came in under that name, and its lines in no
+          // parent are the combined diff's.
+          const lacking = await Promise.all(
+            parents.map(async (parent) =>
+              newPathsIn(await git(["diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", "--no-textconv", parent, sha, "--"])),
+            ),
+          );
+          const [first, ...rest] = lacking;
+          for (const path of first?.paths ?? []) {
+            if (!rest.every(({ paths }) => paths.has(path))) continue;
+            const from = lacking.map(({ renamedFrom }) => renamedFrom.get(path)).find((named) => named !== undefined);
+            if (from === undefined) continue;
+            const shown = added.find((file) => file.path === path);
+            if (shown === undefined) added.push({ path, from, lines: [] });
+            else if (shown.from === undefined) added = added.map((file) => (file === shown ? { ...file, from } : file));
+          }
+        }
+        read.push({
+          sha,
+          message: split === -1 ? "" : raw.slice(split + 2),
+          added: added.filter((file) => file.lines.length > 0 || file.from !== undefined),
+        });
+      }
+      return read;
     },
     verifyBundle: async (path) => {
       await git(["bundle", "verify", "--quiet", path]);

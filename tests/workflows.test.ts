@@ -430,9 +430,11 @@ const EXTRA_JOBS: Readonly<Record<string, readonly string[]>> = {
  * before it, which a check below asserts, so a step's position in this list
  * is when it runs.
  *
- * The split is a security boundary, not a refactor. The agent runs with
- * `sudo` and can read every secret its own job names, from memory, and leave
- * something behind for a later step on the same runner; so the job that runs
+ * The split is a security boundary, not a refactor. The agent's job ran with
+ * `sudo` until *Drop sudo* (#891), when the agent could read every secret its
+ * own job names, from memory. It still runs as its job's user, so it can read
+ * what that user can and leave something behind for a later step on the same
+ * runner; so the job that runs
  * it is read-only and names no PAT, and everything that writes runs on a
  * runner it never touched.
  */
@@ -1572,6 +1574,7 @@ describe("PR workflows refuse a closed or merged PR", () => {
       status: "${{ steps.merged.outputs.status }}",
       base: "${{ steps.merged.outputs.base }}",
       conflicts: "${{ steps.merged.outputs.conflicts }}",
+      "allow-protected": "${{ steps.state.outputs.allowProtected }}",
       started: "${{ steps.clock.outputs.started }}",
       "failure-reason": "${{ steps.state.outputs.failure-reason || steps.merged.outputs.failure-reason }}",
     });
@@ -4808,6 +4811,7 @@ describe("agent-implement's gate is `implement:gate`, before any checkout", () =
       branch: "${{ steps.state.outputs.branch }}",
       base: "${{ steps.state.outputs.base }}",
       tip: "${{ steps.state.outputs.tip }}",
+      "allow-protected": "${{ steps.state.outputs.allowProtected }}",
       started: "${{ steps.clock.outputs.started }}",
       "failure-reason": "${{ steps.state.outputs.failure-reason }}",
     });
@@ -5012,6 +5016,7 @@ describe("agent-implement-prd's gate is `implement-prd:gate`, before any checkou
       subs: state("subs"),
       build: state("build"),
       finishing: state("finishing"),
+      "allow-protected": state("allow_protected"),
       started: "${{ steps.clock.outputs.started }}",
       "failure-reason": state("failure-reason"),
     });
@@ -5042,6 +5047,7 @@ describe("agent-implement-prd's gate is `implement-prd:gate`, before any checkou
       const out = glue({
         "gate.json": JSON.stringify({
           proceed: "true",
+          allowProtected: "true",
           decision: "build",
           prdBranch: "agent/prd-171-a",
           prdBranchExists: true,
@@ -5054,7 +5060,7 @@ describe("agent-implement-prd's gate is `implement-prd:gate`, before any checkou
         }),
       });
 
-      expect(out).toMatch(/^proceed=true\nbuild=true\nfinishing=false\nprd_branch=agent\/prd-171-a\nprd_branch_exists=true\nprd_tip=abc\nprd_pr=201\nlanded=1\nsubs=3\nsub=173\nsub_k=2\nsub_title<<TITLE_\S+\nSlice \$\(two\) `x`\nTITLE_\S+\n$/);
+      expect(out).toMatch(/^proceed=true\nallow_protected=true\nbuild=true\nfinishing=false\nprd_branch=agent\/prd-171-a\nprd_branch_exists=true\nprd_tip=abc\nprd_pr=201\nlanded=1\nsubs=3\nsub=173\nsub_k=2\nsub_title<<TITLE_\S+\nSlice \$\(two\) `x`\nTITLE_\S+\n$/);
     });
 
     it("copies a finishing run's, with no slice and an empty tip kept", () => {
@@ -5275,6 +5281,7 @@ describe("implement's agent job runs implement:prepare and implement:bundle from
       ["Install dependencies", "adopter"],
       ["Install Claude Code", "adopter"],
       ["Authenticate to GitHub Packages", undefined],
+      ["Drop sudo", "glue"],
       ["Run implementation agent", '"$RUNNER_TEMP/node_modules/.bin/agent-workflows" implement'],
       ["Redact the session transcript", "glue"],
       ["Upload the session transcript", undefined],
@@ -5474,6 +5481,7 @@ describe("implement-prd's agent job runs implement-prd:prepare and implement-prd
       ["Install dependencies", "adopter"],
       ["Install Claude Code", "adopter"],
       ["Authenticate to GitHub Packages", undefined],
+      ["Drop sudo", "glue"],
       ["Run implementation agent", BY_PATH("implement-prd")],
       ["Redact the session transcript", "glue"],
       ["Upload the session transcript", undefined],
@@ -5700,6 +5708,7 @@ describe("implement-prd's publish job marks and pushes the slice, and asks for i
       LANDED: "${{ needs.gate.outputs.landed }}",
       BASE_SHA: "${{ needs.catch_up.outputs.head }}",
       SUB: "${{ needs.gate.outputs.sub }}",
+      ALLOW_PROTECTED: "${{ needs.gate.outputs.allow-protected }}",
     });
     // Every required input is set; the optional ones the job leaves unset take
     // their defaults, and Actions sets `GITHUB_SERVER_URL` and
@@ -7122,6 +7131,8 @@ describe("the adoption doc gives every label a lifecycle, in a column", () => {
     "marker, removed on success",
     // `agent:merge` (#588, ADR 0009): a standing authorisation, not a run's label.
     "armed until merged or disarmed",
+    // `agent:allow-protected` (#891): a maintainer's permission, read by the gate.
+    "permission, which no run takes off",
   ];
 
   const cellsOf = (row: string): readonly string[] =>
@@ -9614,6 +9625,7 @@ describe("the red check runs a PR's tests against the merge-base, holding nothin
       "Install the toolchain from mise.toml",
       "Setup Node.js",
       "Install dependencies",
+      "Drop sudo",
       "Run the tests against the merge-base",
       "Classify each test as red, broken or passed",
       "Hand the report to the review",
@@ -9778,10 +9790,12 @@ describe("the red check runs a PR's tests against the merge-base, holding nothin
 
 /**
  * **The job that runs the agent can write nothing, and the jobs that write run
- * no agent.** The agent runs with the runner's passwordless `sudo`, so it can
- * read the runner process's memory, which holds every secret its job names
- * from the job's start — in a step that never runs, too (probed 2026-10-02) —
- * and it can leave something behind for a later step on the same runner. So
+ * no agent.** The agent ran with the runner's passwordless `sudo` until a
+ * *Drop sudo* step (#891) took it away, and with it could read the runner
+ * process's memory, which holds every secret its job names from the job's
+ * start — in a step that never runs, too (probed 2026-10-02). It still runs
+ * as the user every step of its job runs as, so it can read what that user
+ * can and leave something behind for a later step on the same runner. So
  * the split, not the scrubbing, is the boundary: the agent's job names no PAT
  * and holds a read-only token, and everything that writes runs on a runner the
  * agent never touched, taking from it only an artifact it checks.
@@ -10609,9 +10623,10 @@ describe("no checkout an agent runs in leaves a credential behind", () => {
 
 /**
  * **No job that runs an agent names a secret that writes** (#307, #316). The
- * agent runs with `sudo` and can read its runner's memory, which holds every
- * secret the job names from its first step, a step whose `if:` is false
- * included. So the only secrets such a job may name are the agent's own token
+ * agent's job ran with `sudo` until *Drop sudo* (#891), when the agent could
+ * read its runner's memory, which holds every secret the job names from its
+ * first step, a step whose `if:` is false included; its user can still read
+ * what its job's processes expose. So the only secrets such a job may name are the agent's own token
  * and the job token, whose reach its `permissions:` decide. Whatever else a run
  * needs to know about a secret, such as whether it is set, it learns from a
  * job no agent runs in.
@@ -11460,6 +11475,7 @@ describe("update-branch.yml decides nothing in inline shell", () => {
       ["Install dependencies", "adopter"],
       ["Install Claude Code", "adopter"],
       ["Authenticate to GitHub Packages", undefined],
+      ["Drop sudo", "glue"],
       ["Resolve conflicts", '"$RUNNER_TEMP/node_modules/.bin/agent-workflows" update-branch'],
       ["Redact the session transcript", "glue"],
       ["Upload the session transcript", undefined],
@@ -12256,5 +12272,101 @@ describe("the merge workflow arms, merges and disarms in one job that runs nothi
     // The local caller waits for the release that ships `merge.yml`
     // (`awaitingRelease`), and then is the reference's copy.
     expect(others.map((caller) => caller.file)).toEqual(awaitingRelease().includes(MERGE) ? [] : [path.join(WORKFLOW_DIR, "agent-pr.yml")]);
+  });
+});
+
+/**
+ * **Drop sudo** (#891): the hosted runner's passwordless `sudo` and its docker
+ * socket would let an agent, or a pull request's tests, read the runner
+ * process's memory and leave something root-owned behind for a later step. So
+ * every agent's job, and review's red check, drops both last before the step
+ * that runs untrusted code, once everything that may need root is installed.
+ */
+describe("every agent's job, and the red check, drops sudo last before what it runs", () => {
+  const UPDATE_BRANCH = path.join(WORKFLOW_DIR, "update-branch.yml");
+  const JOBS: readonly (readonly [file: string, job: string, runs: string, after: readonly string[]])[] = [
+    [IMPLEMENT, "implement", "Run implementation agent", ["Install dependencies", "Install Claude Code", "Authenticate to GitHub Packages"]],
+    [PRD, "implement-prd", "Run implementation agent", ["Install dependencies", "Install Claude Code", "Authenticate to GitHub Packages"]],
+    [FIX, "fix", "Run fix agent", ["Install dependencies", "Install Claude Code", "Authenticate to GitHub Packages"]],
+    [UPDATE_BRANCH, "update-branch", "Resolve conflicts", ["Install dependencies", "Install Claude Code", "Authenticate to GitHub Packages"]],
+    [REVIEW, "review", "Run review agent", ["Install dependencies", "Install Claude Code", "Authenticate to GitHub Packages"]],
+    [REVIEW, "red-check", "Run the tests against the merge-base", ["Install dependencies"]],
+  ];
+  const TOOLCHAIN = ["Install the toolchain from mise.toml", "Setup Node.js"];
+
+  it.each(JOBS)("%s's %s job: immediately before %s, after the toolchain, the setup and Claude Code", (file, job, runs, after) => {
+    const names = (jobNamed(file, job).steps ?? []).map((s) => s.name ?? "");
+    const at = names.indexOf("Drop sudo");
+
+    expect(names.filter((name) => name === "Drop sudo")).toHaveLength(1);
+    expect(names[at + 1]).toBe(runs);
+    for (const name of [...TOOLCHAIN, ...after]) {
+      expect(names.indexOf(name), name).toBeGreaterThanOrEqual(0);
+      expect(names.indexOf(name), name).toBeLessThan(at);
+    }
+  });
+
+  it.each(JOBS)("%s's %s job: revokes passwordless sudo, locks the docker socket down, and checks", (file, job) => {
+    const steps = jobNamed(file, job).steps ?? [];
+    const drop = steps.find((s) => s.name === "Drop sudo");
+    const run = drop?.run ?? "";
+
+    expect(drop?.if).toContain("runner.os == 'Linux'");
+    expect(run).toContain("set -euo pipefail");
+    expect(run).toContain("sudo chown root:root /var/run/docker.sock");
+    expect(run).toContain("sudo chmod 0600 /var/run/docker.sock");
+    expect(run).toMatch(/find \/etc\/sudoers\.d -type f -exec grep -l NOPASSWD/);
+    expect(run).toContain('sed -i "/NOPASSWD/d" /etc/sudoers');
+    expect(run.indexOf("sudo -k")).toBeGreaterThan(run.indexOf("NOPASSWD"));
+    expect(run.indexOf("if sudo -n true")).toBeGreaterThan(run.indexOf("sudo -k"));
+    // Nothing after it in the job asks for root back.
+    const later = steps.slice(steps.indexOf(drop ?? {}) + 1);
+    expect(later.map((s) => s.run ?? "").join("\n")).not.toMatch(/\bsudo\b/);
+  });
+
+  /** The step's own shell, over a `sudo` that records what it is asked and answers `-n true` as told. */
+  describe.skipIf(!["bash"].every((command) => {
+    try {
+      execFileSync("sh", ["-c", `command -v ${command}`], { timeout: SUBPROCESS_TIMEOUT });
+      return true;
+    } catch {
+      return false;
+    }
+  }))("the step, executed", () => {
+    const drop = (still: boolean): { readonly ok: boolean; readonly calls: readonly string[] } => {
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), "drop-sudo-"));
+      const bin = path.join(temp, "bin");
+      fs.mkdirSync(bin);
+      const calls = path.join(temp, "calls");
+      fs.writeFileSync(
+        path.join(bin, "sudo"),
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\nif [ "$*" = "-n true" ]; then exit ${still ? 0 : 1}; fi\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      const run = (jobNamed(IMPLEMENT, "implement").steps ?? []).find((s) => s.name === "Drop sudo")?.run ?? "";
+      let ok = true;
+      try {
+        execFileSync("bash", ["-c", run], { timeout: SUBPROCESS_TIMEOUT, stdio: "pipe", env: { PATH: `${bin}:${process.env["PATH"] ?? ""}` } });
+      } catch {
+        ok = false;
+      }
+      const said = fs.readFileSync(calls, "utf8").split("\n").filter((line) => line !== "");
+      fs.rmSync(temp, { recursive: true, force: true });
+      return { ok, calls: said };
+    };
+
+    it("passes once sudo -n true fails, having revoked the sudoers entries and dropped the cached credential first", () => {
+      const { ok, calls } = drop(false);
+
+      expect(ok).toBe(true);
+      const at = (prefix: string): number => calls.findIndex((call) => call.startsWith(prefix));
+      expect(at("sh -c find /etc/sudoers.d")).toBeGreaterThanOrEqual(0);
+      expect(at("-k")).toBeGreaterThan(at("sh -c find /etc/sudoers.d"));
+      expect(calls.at(-1)).toBe("-n true");
+    });
+
+    it("fails the job where sudo still runs without a password", () => {
+      expect(drop(true).ok).toBe(false);
+    });
   });
 });
