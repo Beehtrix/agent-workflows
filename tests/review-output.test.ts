@@ -55,6 +55,7 @@ import { applyCriteriaRulings } from "../review/acceptance-criteria.js";
 import { LIVE_PROMPT } from "./review/branch-rules.js";
 import { FINAL_SUMMARY_SHAPE } from "../review/pr-summary.js";
 import { REVIEW_PROMPT } from "./review/finding-history.js";
+import { published } from "./review/published.js";
 
 /** Every row a verdict can post: the table's three, and each cause of a closer look. */
 const EVERY_ROW: readonly VerdictRow[] = [
@@ -446,6 +447,28 @@ describe("recordFollowUps", () => {
     expect(first?.body).toContain("its path is no file in the repository");
     expect(first?.body).not.toContain("nothing in the change caused it");
     expect(second?.body).toContain("nothing in the change caused it");
+  });
+
+  /**
+   * A suggested change is carried apart from the body (#917), so a moved
+   * finding's entry carries it as an ordinary code block: the issue filed on
+   * merge, and a fix run, still have the change the review proposed.
+   */
+  it("carries a moved finding's suggested change, as an ordinary code block fenced past any run in it", () => {
+    const [plain, ticked] = recordFollowUps(
+      [moved({ suggestion: "const key = hash(tenant, id);\n" }), moved({ startLine: 86, suggestion: "a ```` b" })],
+      [],
+    ).followUps;
+
+    expect(plain?.body).toContain("_The suggested replacement for line 88:_\n\n```\nconst key = hash(tenant, id);\n```");
+    expect(plain?.body).not.toContain("```suggestion");
+    expect(ticked?.body).toContain("_The suggested replacement for lines 86-88:_\n\n`````\na ```` b\n`````");
+  });
+
+  it("says a moved finding's suggested change was left out where its fence would be too long", () => {
+    const [entry] = recordFollowUps([moved({ suggestion: "`".repeat(10) })], []).followUps;
+
+    expect(entry?.body).toContain("_A suggested change was left out: it holds a run of 10 backticks");
   });
 
   it("keeps the finding whole, and says how it got here", () => {
@@ -2464,7 +2487,7 @@ describe("a finding the record does not read a label on", () => {
     });
 
     expect(body).toContain("the cache key omits the tenant");
-    expect(reviewThreads(findingsHandOver(placed)).map((t) => t.path)).toEqual(["src/queue.ts"]);
+    expect(reviewThreads(published(findingsHandOver(placed))).map((t) => t.path)).toEqual(["src/queue.ts"]);
   });
 
   /** And it must not derive *approval recommended* over the group it is in. */
@@ -2818,7 +2841,7 @@ describe("what meets the fix threshold", () => {
     ]);
     const rated = parse({ findings: [{ path: "src/a.ts", line: 4, body: "b", severity: "low" }] }).findings;
     const bodies = (fs: readonly Finding[]) =>
-      reviewThreads(findingsHandOver(fs.map((f, i): PlacedFinding => ({ id: `f-${i}`, placement: "line", finding: f })))).map((t) => t.body);
+      reviewThreads(published(findingsHandOver(fs.map((f, i): PlacedFinding => ({ id: `f-${i}`, placement: "line", finding: f }))))).map((t) => t.body);
 
     for (const body of [...bodies(unrated), ...bodies(criterion)]) {
       expect(body).toMatch(/<!-- agent-finding f-0 title:/);
@@ -2830,6 +2853,19 @@ describe("what meets the fix threshold", () => {
 
   it("finds nothing to place where nothing is open", () => {
     expect(placeByThreshold({ placed: [], stillOpen: [], threshold: "medium" })).toMatchObject({ kind: "none", minor: [], transitioned: [] });
+  });
+
+  /** A minor entry is all a fix run and the filed issue see of the finding, so it keeps the suggested change (#917). */
+  it("carries an own finding's suggested change into its minor entry", () => {
+    const placement = placeByThreshold({
+      placed: [own({ severity: "low", line: 7, body: "**Fix before merge.** the log line names the wrong field", suggestion: "log(tenant);" })],
+      stillOpen: [],
+      threshold: "medium",
+      nextId: () => "fu-00000001",
+    });
+    expect(placement.minor.map((m) => m.body)).toEqual([
+      "the log line names the wrong field\n\n_The suggested replacement for line 7:_\n\n```\nlog(tenant);\n```",
+    ]);
   });
 
   /**
@@ -2961,7 +2997,7 @@ index 0ff3bbb..c6ca7ae 100644
   });
 
   it("opens a thread for every finding it placed", () => {
-    const posted = reviewThreads(findingsHandOver(placed)).map((t) => t.body).join("\n");
+    const posted = reviewThreads(published(findingsHandOver(placed))).map((t) => t.body).join("\n");
 
     for (const f of [ON_A_LINE, PAST_THE_HUNKS]) expect(posted).toContain(f.title);
     expect(posted).not.toContain(IN_AN_UNTOUCHED_FILE.title);
@@ -3094,7 +3130,7 @@ index 0ff3bbb..c6ca7ae 100644
 
   /** Each thread carries the id the workflow wrote for it. */
   it("gives every posted finding an id a later round can read back", () => {
-    const posted = [...reviewThreads(findingsHandOver(placed)).map((t) => t.body), render()].join("\n");
+    const posted = [...reviewThreads(published(findingsHandOver(placed))).map((t) => t.body), render()].join("\n");
 
     expect(new Set(placed.map((p) => p.id)).size).toBe(2);
     for (const p of placed) {
@@ -4607,5 +4643,24 @@ describe("the review brief's CI and suggestion sections say one thing one way", 
     expect(suggested).toMatch(/Replaces exactly the anchored lines/);
     expect(suggested).not.toMatch(/startLine whenever/);
     expect(suggested).not.toMatch(/nested code fence|-\/\+ markers/);
+  });
+
+  /** The suggestion is its own field, which the workflow fences (#917). */
+  it("asks for a suggestion in its own field, and never for a fence in the body", () => {
+    const suggested = section("SUGGESTED CHANGES");
+    expect(suggested).toMatch(/give it as the finding's `suggestion`, a field of its own beside the body/);
+    expect(suggested).toMatch(/never put a suggestion block in the body/);
+    expect(suggested).not.toMatch(/```suggestion/);
+    expect(suggested).not.toMatch(/block in the finding's body/);
+  });
+
+  it("documents the suggestion field in the extraction brief, and its example uses it", () => {
+    const extraction = fs.readFileSync(path.join("review", "extraction.md"), "utf8");
+    expect(plain(extraction)).toMatch(/`suggestion` is optional: the exact replacement text for the anchored lines, as code/);
+    expect(extraction).not.toContain("```suggestion");
+    const example = extraction.split("\n").find((line) => line.includes('"startLine": 87')) ?? "";
+    const finding = JSON.parse(example.trim()) as { body: string; suggestion?: string };
+    expect(finding.suggestion).toMatch(/^ \* Returns every match/);
+    expect(finding.body).not.toContain("```");
   });
 });
