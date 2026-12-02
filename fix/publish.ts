@@ -11,6 +11,7 @@ import { MAX_OUT_OF_SCOPE_NOTES, renderOutOfScopeNote } from "../shared/fix-note
 import { MAX_TOP_LEVEL_COMMENTS, renderConversationOutcomes, renderTopLevelComment } from "../shared/fix-output.js";
 import { choice, json, list, matching, object, optional, readDirectory, target, text, type Parser } from "../shared/hand-over.js";
 import { waitForHead } from "../shared/head-wait.js";
+import { renderHandBackStatus, spliceStatus, statusBlock } from "../shared/progress-list.js";
 import { FIX_LABEL, PRD_BRANCH_PREFIX, REVIEW_LABEL } from "../shared/record.js";
 import { headed, ROUND_HEADER } from "../shared/round-header.js";
 import { present, rescueIgnored, setAsideNote } from "./hand-over.js";
@@ -215,10 +216,12 @@ export const publish = async (inputs: Inputs, io: Io): Promise<void> => {
   // PRD PR every run that got this far asks for one, whether or not it
   // pushed** (PRD #222), since there the end of a round is a verdict, and is
   // never marked ready. Anywhere else, a run that pushed nothing and noted
-  // nothing hands the pull request back to the human (#159).
+  // nothing hands the pull request back to the human (#159): the status line
+  // is rewritten from "Fixing" to parked (#919), then the ready mark.
   if (state.pushed || state.notesPosted || branch.startsWith(PRD_BRANCH_PREFIX)) {
     await requestReview(inputs, io, pr, loop, workflow, state.head);
   } else {
+    await rewriteHandBackStatus(io, workflow, pr, handOver["thread_outcomes.json"] ?? []);
     await tolerated(
       inWriteLog(`Could not mark PR #${pr} ready for review. If neither the loop's App nor AGENT_PAT is set this is expected: GITHUB_TOKEN cannot do it. Mark it ready by hand.`),
       () => loop.markReadyForReview(pr),
@@ -350,12 +353,50 @@ const requestReview = async (
 };
 
 /**
+ * The status line on a hand-back (#919): parked, naming the open count and
+ * linking the review that left the findings, replaced between its markers
+ * (`spliceStatus`). A body with none, or half of one, or two, is left as it
+ * is. Tolerated, so a rewrite GitHub refuses still marks the pull request
+ * ready.
+ */
+const rewriteHandBackStatus = async (
+  io: Io,
+  workflow: Writer,
+  pr: number,
+  outcomes: readonly { readonly threadId: string }[],
+): Promise<void> => {
+  let seeIt: string | undefined;
+  try {
+    const posted = await io.github.reviews(pr);
+    const url = posted.at(-1)?.url;
+    seeIt = url === undefined || url === "" ? undefined : url;
+  } catch (error) {
+    console.log(`::warning::Could not read PR #${pr}'s reviews for the status line: ${describe(error)}`);
+  }
+  const line = statusBlock(renderHandBackStatus({ open: outcomes.length, ...(seeIt === undefined ? {} : { seeIt }) }));
+  try {
+    const done = await workflow.editPullRequest(pr, { body: (live) => spliceStatus(live, line) });
+    console.log(
+      done.outcome === "applied"
+        ? `Wrote PR #${pr}'s status line.`
+        : `PR #${pr}'s body has no status line, or half of one, or two, or it already says this, so none is written.`,
+    );
+  } catch (error) {
+    if (!(error instanceof WriteFailed)) throw error;
+    console.log(
+      `::warning::Could not write PR #${pr}'s status line. GitHub's reply is in the write log; the pull request is still marked ready.`,
+    );
+  }
+};
+
+/**
  * What `fix:publish` may write, and how many of each (ADR 0005): one push and
  * one rescue deletion; a reply per thread on the pull request, and no
  * resolve; a comment each for the rescue note, the nothing-to-do note, the
  * conversation record and the note that no review will start, and the
  * runner's caps of top-level comments and notes; two label removals and one
- * `agent:review`; and one ready mark. Anything else is refused and stops it.
+ * `agent:review`; one ready mark; and one status-line edit on a hand-back
+ * (#919). Anything else is refused and stops it.
  */
 const limits = (threads: number): Limits => ({
   pushRef: 1,
@@ -365,6 +406,7 @@ const limits = (threads: number): Limits => ({
   removeLabel: 2,
   addLabel: 1,
   markReadyForReview: 1,
+  editPullRequest: 1,
 });
 
 /** A read publish cannot go on without, its failure said as a sentence: nothing has been written yet. */

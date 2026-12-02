@@ -9,6 +9,7 @@ import type { CheckoutIo, Token } from "../../shared/command-io.js";
 import type { COMMANDS } from "../../shared/contract.js";
 import { readOutOfScopeNote, renderOutOfScopeNote, type OutOfScopeNote } from "../../shared/fix-notes.js";
 import { renderConversationOutcomes } from "../../shared/fix-output.js";
+import { renderHandBackStatus, spliceStatus, statusBlock } from "../../shared/progress-list.js";
 import {
   CONVERSATION_OUTCOME_MARKER,
   FIX_LABEL,
@@ -242,7 +243,16 @@ describe("fix:publish writes in today's order", () => {
 
     await run();
 
-    expect(asked).toEqual({ pushRef: 1, deleteRef: 1, reply: 2, comment: 8, removeLabel: 2, addLabel: 1, markReadyForReview: 1 });
+    expect(asked).toEqual({
+      pushRef: 1,
+      deleteRef: 1,
+      reply: 2,
+      comment: 8,
+      removeLabel: 2,
+      addLabel: 1,
+      markReadyForReview: 1,
+      editPullRequest: 1,
+    });
   });
 
   it("puts the round header on the record, the comments and the notes, and their markers after", async () => {
@@ -531,16 +541,107 @@ describe("fix:publish refuses a hand-over it cannot trust, before its first writ
 });
 
 describe("fix:publish ends the round the way the run went", () => {
+  const REVIEW_URL = "https://github.com/o/r/pull/7#pullrequestreview-1";
+  const OUTSIDE = "Maintainer note that must stay byte for byte.\n\n## Their section\n\nKept.";
+
+  /** A body whose status line still says Fixing, with maintainer text outside the block. */
+  const fixingBody = (): string =>
+    `> [!NOTE]\n> ${statusBlock(`**🔧 Fixing:** 2 findings open. [See it](${REVIEW_URL})`)}\n>\n> ${OUTSIDE}`;
+
+  /** Seed the review the hand-back status line links. */
+  const priorReview = (): void => {
+    github.reviews.push({
+      token: "workflow",
+      pullRequestId: github.pullRequests.get(PR)!.nodeId,
+      commit: HEAD,
+      body: "## Agent review\n\nChanges recommended.",
+      threads: [],
+      url: REVIEW_URL,
+    });
+  };
+
   /** A run that pushed nothing and noted nothing hands the pull request back to the human (#159). */
   it("marks a regular pull request ready where it pushed nothing and noted nothing, and asks for no review", async () => {
     handOver();
 
     await run();
 
-    expect(writeTypes()).toEqual(["reply", "reply", "comment", "markReadyForReview"]);
+    expect(writeTypes()).toEqual(["reply", "reply", "comment", "editPullRequest", "markReadyForReview"]);
     expect(writes().at(-1)?.token).toBe("loop");
     expect(github.pullRequests.get(PR)?.draft).toBe(false);
     expect(github.pullRequests.get(PR)?.labels).toEqual([FIX_LABEL]);
+  });
+
+  /**
+   * On that hand-back the status line is rewritten from Fixing to parked (#919),
+   * naming the open count and linking the review, with the body outside the
+   * block left as it was.
+   */
+  it("rewrites the status line to parked on a hand-back, leaving the rest of the body alone", async () => {
+    const before = fixingBody();
+    github.pullRequests.get(PR)!.body = before;
+    priorReview();
+    handOver();
+
+    await run();
+
+    const expected = spliceStatus(before, statusBlock(renderHandBackStatus({ open: 2, seeIt: REVIEW_URL })))!;
+    expect(github.pullRequests.get(PR)?.body).toBe(expected);
+    expect(expected).toContain(OUTSIDE);
+    expect(expected).toContain("**⏸️ Parked:** the fix round changed no code · 2 findings open.");
+    expect(expected).not.toContain("**🔧 Fixing:**");
+    expect(writeTypes()).toEqual(["reply", "reply", "comment", "editPullRequest", "markReadyForReview"]);
+    expect(github.pullRequests.get(PR)?.draft).toBe(false);
+  });
+
+  /** A PRD branch always asks for a review (PRD #222), and a push starts one: neither rewrites the status line. */
+  it.each([
+    ["a PRD branch", { BRANCH: PRD } as Partial<Inputs>, false],
+    ["a push", {} as Partial<Inputs>, true],
+  ])("leaves the status line alone on %s", async (_case, over, pushed) => {
+    const before = fixingBody();
+    github.pullRequests.get(PR)!.body = before;
+    if (pushed) {
+      bundle();
+      git = holding({ [TIP]: [HEAD, TIP] });
+    } else {
+      git = holding({ [TIP]: [HEAD, TIP] }, [{ ref: `refs/heads/${PRD}`, commit: TIP }]);
+    }
+    handOver();
+
+    await run(INPUTS(over));
+
+    expect(github.pullRequests.get(PR)?.body).toBe(before);
+    expect(writeTypes()).not.toContain("editPullRequest");
+    expect(writeTypes()).not.toContain("markReadyForReview");
+  });
+
+  /** A failed status rewrite still marks the pull request ready (#919). */
+  it("marks the pull request ready where the status rewrite was refused", async () => {
+    github.pullRequests.get(PR)!.body = fixingBody();
+    priorReview();
+    github.fails = (write) => write.type === "editPullRequest";
+    handOver();
+
+    await run();
+
+    expect(github.pullRequests.get(PR)?.draft).toBe(false);
+    expect(writeTypes()).toEqual(["reply", "reply", "comment", "editPullRequest", "markReadyForReview"]);
+    expect(warnings()).toEqual([expect.stringContaining("Could not write PR #7's status line.")]);
+    expect(logLines().at(-1)).toMatchObject({ ended: "finished" });
+  });
+
+  /** A body with no status block is left as it is, by spliceStatus's rule. */
+  it("leaves a body with no status block as it is on a hand-back", async () => {
+    github.pullRequests.get(PR)!.body = OUTSIDE;
+    priorReview();
+    handOver();
+
+    await run();
+
+    expect(github.pullRequests.get(PR)?.body).toBe(OUTSIDE);
+    expect(writeTypes()).toContain("editPullRequest");
+    expect(writeTypes().at(-1)).toBe("markReadyForReview");
   });
 
   /** A note asks for the review that rules on it (#213). */

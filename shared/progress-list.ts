@@ -326,7 +326,8 @@ const blockIn = (body: string, start: string, end: string): string | null | unde
  * A regular pull request's status line (#298), as its review leaves it: ready
  * for a human on an approval, fixing where a fix round starts, and parked on
  * a human otherwise, linking the review. The opening run writes the first one,
- * and every review rewrites it.
+ * and every review rewrites it. A fix round that hands the pull request back
+ * without pushing rewrites it again (#919), as `renderHandBackStatus`.
  */
 export const renderPrStatus = (review: {
   readonly verdict: Verdict;
@@ -347,6 +348,22 @@ export const renderPrStatus = (review: {
   if (review.verdict === "needs a closer look") return `**⏸️ Parked:** the review needs a closer look. ${link}`;
   const open = findings(review.open) ?? "no findings open";
   return review.startsFixRound ? `**🔧 Fixing:** ${open}. ${link}` : `**⏸️ Parked:** ${open}. ${link}`;
+};
+
+/**
+ * A regular pull request's status line after a fix round that pushed nothing
+ * and noted nothing, so the pull request is handed back (#919): parked, saying
+ * the round changed no code and how many findings are still open, linking the
+ * review that left them where there is one.
+ */
+export const renderHandBackStatus = (handBack: {
+  readonly open: number;
+  /** The review that left the findings, where one was read. */
+  readonly seeIt?: string | undefined;
+}): string => {
+  const open = findings(handBack.open) ?? "no findings open";
+  const link = handBack.seeIt === undefined || handBack.seeIt === "" ? "" : ` [See it](${handBack.seeIt})`;
+  return `**⏸️ Parked:** the fix round changed no code · ${open}.${link}`;
 };
 
 /** The status line a pull request opens with, before its first review. */

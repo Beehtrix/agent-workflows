@@ -557,6 +557,8 @@ final review's placeholder, a second rule, the progress list, and the `Closes` b
 it reuses, it splices the progress list and status line in, and appends the `Closes` block where
 the body has no `Closes` marker. `review:publish` writes
 the summary block, its marks and a regular pull request's status line from `review`'s hand-over,
+`fix:publish` a regular pull request's status line on a hand-back that pushed nothing and noted
+nothing (#919), from the open thread count and the latest review's link,
 `review:advance` a PRD PR's progress list and status line from `review`'s park hand-over,
 `implement-prd:gate` the building row and status line of the slice a build run starts, as
 `showBuilding` in `shared/progress-list.ts` builds them, `implement-prd:conclude` the stopped
@@ -3141,8 +3143,12 @@ top-level comments; and the out-of-scope notes. Last, where it pushed, posted a 
 branch, the re-review: a bounded wait for the pull request to show the pushed head, where it pushed,
 then `agent:fix` off, `agent:review` off and on again with the loop's token, and, where
 `LOOP_TOKEN_SOURCE` is neither `app` nor `pat`, a comment saying no review will start. Otherwise,
-off a PRD branch, the ready mark with the loop's token. A failed push or `agent:review` add stops
-the command; every other write is tolerated, a warning where GitHub refuses it.
+off a PRD branch, the status line rewritten to parked (#919) — the fix round changed no code, with
+how many findings are still open, linking the latest review where one was read — then the ready
+mark with the loop's token. A body with no status line, or half of one, or two, is left as it is
+(`spliceStatus`); a failed rewrite is a warning and the ready mark still goes on. A failed push or
+`agent:review` add stops the command; every other write is tolerated, a warning where GitHub
+refuses it.
 
 #### Inputs
 
@@ -3177,6 +3183,8 @@ the command; every other write is tolerated, a warning where GitHub refuses it.
   comments, for the ids it may name and each one's author and link.
 - `RESCUE_BRANCH`'s tip, which the deletion is leased on.
 - The pull request `PR_NUMBER` names, after a push, for whether it shows the pushed head yet.
+- On a hand-back (#919), the pull request's reviews, for the link the parked status line carries,
+  and its live body, for the `agent:status` block the rewrite splices.
 
 **`doctor` cannot check this.** The record is written by the orchestrator's posting code, for the reason §4.3 gives.
 

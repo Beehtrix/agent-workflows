@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   finalReviewRequestedLines,
   progressAtRoundEnd,
+  renderHandBackStatus,
   renderPrdStatus,
   renderPrStatus,
   renderProgressList,
@@ -398,5 +399,16 @@ describe("a regular pull request's status line", () => {
     expect(renderPrStatus({ verdict: "approval recommended", startsFixRound: false, open: 0, minor: 0, review })).toBe(
       `**✅ Ready for you:** the review recommends approval. [See it](${review})`,
     );
+  });
+
+  /** A fix round that hands the pull request back (#919): parked, not still fixing. */
+  it("says the fix round changed no code on a hand-back, with what is open, and links the review", () => {
+    expect(renderHandBackStatus({ open: 2, seeIt: review })).toBe(
+      `**⏸️ Parked:** the fix round changed no code · 2 findings open. [See it](${review})`,
+    );
+    expect(renderHandBackStatus({ open: 1, seeIt: review })).toBe(
+      `**⏸️ Parked:** the fix round changed no code · 1 finding open. [See it](${review})`,
+    );
+    expect(renderHandBackStatus({ open: 0 })).toBe(`**⏸️ Parked:** the fix round changed no code · no findings open.`);
   });
 });
